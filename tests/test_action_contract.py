@@ -41,6 +41,8 @@ def test_action_catalog_is_authenticated_complete_and_manager_free(tmp_path):
         )
 
         by_name = {row["name"]: row for row in full_payload["actions"]}
+        assert by_name["library.search"]["input_schema"]["properties"]["match_mode"]["enum"] == ["all", "any"]
+        assert by_name["library.search"]["guidance"]["summary"]
         assert "lyrics.translate" not in by_name
 
         transcription = by_name["audio.transcribe"]

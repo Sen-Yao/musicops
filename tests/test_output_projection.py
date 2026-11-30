@@ -26,6 +26,38 @@ def test_library_search_requests_only_metadata_and_audio(tmp_path, monkeypatch):
     assert requested == [{"metadata", "audio"}]
 
 
+def test_any_search_uses_filename_candidate_and_prunes_internal_directories(tmp_path, monkeypatch):
+    root = tmp_path / "music"
+    (root / "Artist").mkdir(parents=True)
+    (root / ".backup").mkdir(parents=True)
+    for path in (root / "Artist" / "Song - Artist.flac", root / ".backup" / "Song - Artist.flac"):
+        path.write_bytes(b"fixture")
+    inspector = LibraryInspector(root)
+    reads = []
+
+    def evidence(file_path, *, include=None, **_kwargs):
+        reads.append(file_path)
+        return {
+            "ok": True,
+            "exists": True,
+            "metadata": {"title": "Song", "artist": "Artist", "album": "Album"},
+            "duration": "03:00",
+            "warnings": [],
+        }
+
+    monkeypatch.setattr(inspector, "evidence_for_file", evidence)
+    result = inspector.search_files("Song Artist", match_mode="any")
+    hidden = inspector.search_files(".backup/Song - Artist.flac")
+
+    assert result["match_status"] == "found"
+    assert result["search_strategy"] == "filename_candidate"
+    assert result["metadata_read_count"] == 1
+    assert result["search_exhaustive"] is False
+    assert result["excluded_directory_count"] == 1
+    assert hidden["search_strategy"] == "exact_path"
+    assert hidden["result_count"] == 1
+
+
 def test_library_summary_omits_cover_data_and_lyrics_text(tmp_path, monkeypatch):
     root = tmp_path / "music"
     root.mkdir()

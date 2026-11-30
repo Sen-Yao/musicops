@@ -53,19 +53,28 @@ is `none`, `explicit_intent_sufficient`, or
 `explicit_preview_approval`. Configured processor actions identify their
 data-handling boundary.
 
+`library.search` keeps `match_mode: "all"` as its default and returns every
+matching file up to the requested limit. Use `match_mode: "any"` for a
+download-preflight existence check. The result reports `match_status` as
+`found`, `not_found`, or `inconclusive`. An absence decision requires
+`search_exhaustive: true` with no warning or partial scan state.
+
 ## Normalized Import
 
 The normal import path is:
 
-1. Select one canonical release with `metadata.search` and
-   `metadata.fetch`.
-2. Run `download.search`, then call `download.fetch` with its operation ID,
+1. Run `library.search` with `match_mode: "any"` before remote metadata or
+   audio acquisition when the requested identity is sufficient. A verified
+   `found` result can return the existing file without downloading audio.
+2. Select one canonical release with `metadata.search` and `metadata.fetch`
+   only when acquisition remains necessary.
+3. Run `download.search`, then call `download.fetch` with its operation ID,
    candidate index, and the selected canonical metadata operation/manifest/track.
-3. Resolve content rating and best-effort lyrics/translation/cover evidence.
-4. Call `library.import.prepare` to create one normalized staged artifact.
-5. Submit `library.import`; when the response requires approval, review and
+4. Resolve content rating and best-effort lyrics/translation/cover evidence.
+5. Call `library.import.prepare` to create one normalized staged artifact.
+6. Submit `library.import`; when the response requires approval, review and
    approve exactly that server-generated artifact.
-6. Inspect the publication read-back. Run `navidrome.verify` with
+7. Inspect the publication read-back. Run `navidrome.verify` with
    `expected_present: true` when playback visibility is requested or when
    troubleshooting indexing.
 

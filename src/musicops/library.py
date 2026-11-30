@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
-from typing import Any
+from time import perf_counter
+from typing import Any, Literal
 import unicodedata
 
 try:
@@ -97,6 +98,31 @@ _LYRICS_KEYS = ("lyrics", "LYRICS", "unsyncedlyrics", "\xa9lyr")
 _CENSORED_MARKER_RE = re.compile(r"(?<!\*)\*{2,}(?!\*)")
 _TIMESTAMP_RE = re.compile(r"^\s*(\[[0-9:.]+\])")
 _AUDIO_SUFFIXES = {"mp3", "flac", "m4a", "aac", "ogg", "opus", "wav"}
+_SEARCH_EXCLUDED_DIRECTORIES = frozenset({
+    ".backup",
+    ".trash",
+    "_replaced_by_openclaw",
+    "_MusicOpsSmoke",
+    "_duplicates",
+    "attachments",
+})
+
+
+def _normalized_search_text(value: Any) -> str:
+    return " ".join(unicodedata.normalize("NFKC", str(value or "")).casefold().split())
+
+
+def _search_tokens(value: str) -> list[str]:
+    return re.findall(r"\w+", _normalized_search_text(value), flags=re.UNICODE)
+
+
+def _matches_search_query(searchable: list[str], query: str, *, match_mode: Literal["all", "any"]) -> bool:
+    normalized = [_normalized_search_text(value) for value in searchable if value not in (None, "")]
+    if match_mode == "all":
+        query_norm = _normalized_search_text(query)
+        return any(query_norm in value for value in normalized)
+    tokens = _search_tokens(query)
+    return bool(tokens) and all(any(token in value for value in normalized) for token in tokens)
 
 
 class LibraryInspector:
@@ -137,8 +163,12 @@ class LibraryInspector:
     def search_files(
         self, query: str, limit: int = 20, max_scanned: int = 5000, *,
         include: set[str] | list[str] | tuple[str, ...] | None = None,
+        match_mode: Literal["all", "any"] = "all",
     ) -> dict[str, Any]:
+        started = perf_counter()
         query = (query or "").strip()
+        if match_mode not in {"all", "any"}:
+            match_mode = "all"
         bounded_limit = max(1, min(int(limit), 100))
         bounded_max_scanned = max(1, min(int(max_scanned), 50000))
         if not query:
@@ -146,40 +176,191 @@ class LibraryInspector:
                 "ok": False,
                 "error_type": "empty_query",
                 "query": query,
+                "match_mode": match_mode,
                 "limit": bounded_limit,
                 "max_scanned": bounded_max_scanned,
                 "scanned_count": 0,
+                "metadata_read_count": 0,
+                "elapsed_seconds": round(perf_counter() - started, 6),
+                "search_strategy": "invalid_query",
                 "result_count": 0,
+                "match_status": "not_found",
+                "search_exhaustive": True,
                 "partial": False,
                 "warnings": [],
                 "results": [],
             }
-        query_norm = " ".join(unicodedata.normalize("NFKC", query).casefold().split())
         requested = set(include or ())
         results: list[dict[str, Any]] = []
         warnings: list[dict[str, str]] = []
         scanned_count = 0
+        metadata_read_count = 0
+        metadata_error_count = 0
         partial = False
+        limit_reached = False
+        excluded_directory_count = 0
+        search_strategy = "recursive_metadata"
         if not self.library_root.exists():
             return {
                 "ok": True,
                 "query": query,
+                "match_mode": match_mode,
                 "limit": bounded_limit,
                 "max_scanned": bounded_max_scanned,
                 "scanned_count": 0,
+                "metadata_read_count": 0,
+                "elapsed_seconds": round(perf_counter() - started, 6),
+                "search_strategy": "empty_library",
                 "result_count": 0,
+                "match_status": "not_found",
+                "search_exhaustive": True,
                 "partial": False,
                 "warnings": [],
                 "results": [],
             }
-        for path in self.library_root.rglob("*"):
+
+        exact_path: Path | None = None
+        if "/" in query or "\\" in query:
+            try:
+                candidate_path = self._resolve(query.replace("\\", "/"))
+            except ValueError:
+                candidate_path = None
+            if candidate_path is not None and candidate_path.is_file() and candidate_path.suffix.lower().lstrip(".") in _AUDIO_SUFFIXES:
+                exact_path = candidate_path
+
+        def iter_audio_paths():
+            nonlocal excluded_directory_count
+            for directory, directories, filenames in os.walk(self.library_root, followlinks=False):
+                excluded_directory_count += sum(name in _SEARCH_EXCLUDED_DIRECTORIES for name in directories)
+                directories[:] = sorted(
+                    name for name in directories if name not in _SEARCH_EXCLUDED_DIRECTORIES
+                )
+                for filename in sorted(filenames):
+                    path = Path(directory) / filename
+                    if path.is_file() and path.suffix.lower().lstrip(".") in _AUDIO_SUFFIXES:
+                        yield path
+
+        paths = [exact_path] if exact_path is not None else iter_audio_paths()
+        if exact_path is not None:
+            search_strategy = "exact_path"
+
+        def read_evidence(path: Path) -> tuple[str, dict[str, Any]]:
+            nonlocal metadata_read_count, metadata_error_count
+            rel = path.relative_to(self.library_root).as_posix()
+            metadata_read_count += 1
+            try:
+                evidence = self.evidence_for_file(rel, include={"metadata", "audio", *requested})
+            except Exception as exc:
+                metadata_error_count += 1
+                warnings.append({
+                    "code": "metadata_read_failed",
+                    "detail": f"{rel}:{exc.__class__.__name__}",
+                })
+                return rel, {"ok": False, "exists": True, "metadata": {}, "warnings": []}
+            if evidence.get("ok") is False:
+                metadata_error_count += 1
+            return rel, evidence
+
+        def build_result(path: Path, rel: str, evidence: dict[str, Any]) -> dict[str, Any]:
+            try:
+                size_bytes = path.stat().st_size
+            except OSError:
+                size_bytes = None
+                warnings.append({"code": "file_stat_failed", "detail": rel})
+            result = {
+                "file_path": rel,
+                "suffix": path.suffix.lower().lstrip("."),
+                "size_bytes": size_bytes,
+                "metadata": evidence.get("metadata") or {},
+                "duration": evidence.get("duration"),
+                "warnings": evidence.get("warnings") or [],
+            }
+            if "lyrics_summary" in requested:
+                result["lyrics"] = evidence.get("lyrics") or {"present": False, "length": 0, "line_count": 0}
+            return result
+
+        def response(*, exhaustive: bool) -> dict[str, Any]:
+            if results:
+                match_status = "found"
+            elif partial or metadata_error_count:
+                match_status = "inconclusive"
+            else:
+                match_status = "not_found"
+            return {
+                "ok": True,
+                "query": query,
+                "match_mode": match_mode,
+                "limit": bounded_limit,
+                "max_scanned": bounded_max_scanned,
+                "scanned_count": scanned_count,
+                "metadata_read_count": metadata_read_count,
+                "metadata_error_count": metadata_error_count,
+                "excluded_directory_count": excluded_directory_count,
+                "elapsed_seconds": round(perf_counter() - started, 6),
+                "search_strategy": search_strategy,
+                "result_count": len(results),
+                "match_status": match_status,
+                "search_exhaustive": exhaustive and not limit_reached,
+                "partial": partial,
+                "warnings": warnings,
+                "results": results,
+            }
+
+        if match_mode == "any" and exact_path is None:
+            audio_paths: list[Path] = []
+            evaluated_paths: set[Path] = set()
+            candidate_found = False
+            for path in paths:
+                if scanned_count >= bounded_max_scanned:
+                    partial = True
+                    warnings.append({
+                        "code": "scan_budget_exhausted",
+                        "detail": f"stopped after scanning {bounded_max_scanned} audio files",
+                    })
+                    break
+                scanned_count += 1
+                audio_paths.append(path)
+                rel = path.relative_to(self.library_root).as_posix()
+                if not _matches_search_query([rel], query, match_mode="any"):
+                    continue
+                rel, evidence = read_evidence(path)
+                evaluated_paths.add(path)
+                if evidence.get("ok") is not False and evidence.get("exists") and _matches_search_query(
+                    [str(value) for value in (evidence.get("metadata") or {}).values()],
+                    query,
+                    match_mode="any",
+                ):
+                    results.append(build_result(path, rel, evidence))
+                    candidate_found = True
+                    search_strategy = "filename_candidate"
+                    break
+
+            if candidate_found:
+                return response(exhaustive=False)
+            if partial:
+                search_strategy = "filename_candidate_inconclusive"
+                return response(exhaustive=False)
+
+            search_strategy = "recursive_metadata_fallback"
+            for path in audio_paths:
+                if path in evaluated_paths:
+                    continue
+                rel, evidence = read_evidence(path)
+                if evidence.get("ok") is False or not evidence.get("exists"):
+                    continue
+                if _matches_search_query(
+                    [str(value) for value in (evidence.get("metadata") or {}).values()],
+                    query,
+                    match_mode="any",
+                ):
+                    results.append(build_result(path, rel, evidence))
+                    break
+            return response(exhaustive=True)
+
+        for path in paths:
             if len(results) >= bounded_limit:
+                limit_reached = True
                 break
-            if not path.is_file():
-                continue
-            suffix = path.suffix.lower().lstrip(".")
-            if suffix not in {"mp3", "flac", "m4a", "aac", "ogg", "opus", "wav"}:
-                continue
             scanned_count += 1
             if scanned_count > bounded_max_scanned:
                 scanned_count = bounded_max_scanned
@@ -189,40 +370,15 @@ class LibraryInspector:
                     "detail": f"stopped after scanning {bounded_max_scanned} audio files",
                 })
                 break
-            rel = path.relative_to(self.library_root).as_posix()
-            evidence = self.evidence_for_file(rel, include={"metadata", "audio", *requested})
+            rel, evidence = read_evidence(path)
             metadata = evidence.get("metadata") or {}
             searchable = [rel, *[str(value) for value in metadata.values() if value not in (None, "")]]
-            normalized_searchable = [" ".join(unicodedata.normalize("NFKC", value).casefold().split()) for value in searchable]
-            if not any(query_norm in value for value in normalized_searchable):
+            if evidence.get("ok") is False:
                 continue
-            try:
-                size_bytes = path.stat().st_size
-            except OSError:
-                size_bytes = None
-                warnings.append({"code": "file_stat_failed", "detail": rel})
-            result = {
-                "file_path": rel,
-                "suffix": suffix,
-                "size_bytes": size_bytes,
-                "metadata": metadata,
-                "duration": evidence.get("duration"),
-                "warnings": evidence.get("warnings") or [],
-            }
-            if "lyrics_summary" in requested:
-                result["lyrics"] = evidence.get("lyrics") or {"present": False, "length": 0, "line_count": 0}
-            results.append(result)
-        return {
-            "ok": True,
-            "query": query,
-            "limit": bounded_limit,
-            "max_scanned": bounded_max_scanned,
-            "scanned_count": scanned_count,
-            "result_count": len(results),
-            "partial": partial,
-            "warnings": warnings,
-            "results": results,
-        }
+            if exact_path is None and not _matches_search_query(searchable, query, match_mode="all"):
+                continue
+            results.append(build_result(path, rel, evidence))
+        return response(exhaustive=not partial)
 
     def scan_missing_album(
         self,

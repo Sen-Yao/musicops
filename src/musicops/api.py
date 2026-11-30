@@ -499,9 +499,7 @@ def create_app(
         if name is not None and name not in registry:
             return JSONResponse(status_code=404, content={"ok": False, "detail": "action_not_found"})
         names = [name] if name is not None else sorted(registry)
-        rows = [registry[action_name].effective_descriptor(context, mutation_mode) for action_name in names]
-        if not full:
-            rows = [{key: value for key, value in row.items() if key != "input_schema"} for row in rows]
+        rows = [registry[action_name].effective_descriptor(context, mutation_mode, full=full) for action_name in names]
         return {
             "ok": True,
             "schema_digest": action_schema_digest,

@@ -103,6 +103,7 @@ class Action:
     availability: Availability = _available
     resources: ResourceResolver = field(default=lambda _model: [])
     preview: PreviewBuilder | None = None
+    guidance: dict[str, Any] = field(default_factory=dict)
 
     def contract_descriptor(self) -> dict[str, Any]:
         schema = self.input_model.model_json_schema()
@@ -124,6 +125,8 @@ class Action:
             row["data_handling"] = self.data_handling
         if self.operation_profile is not None:
             row["operation_profile"] = self.operation_profile
+        if self.guidance:
+            row["guidance"] = self.guidance
         return row
 
     def schema_digest(self) -> str:
@@ -143,8 +146,13 @@ class Action:
         return row
 
 
-    def effective_descriptor(self, context: ActionContext, mutation_mode: str) -> dict[str, Any]:
+    def effective_descriptor(self, context: ActionContext, mutation_mode: str, *, full: bool = True) -> dict[str, Any]:
         row = self.descriptor(context)
+        if not full:
+            row.pop("input_schema", None)
+            guidance = row.get("guidance")
+            if isinstance(guidance, dict) and "example" in guidance:
+                row["guidance"] = {key: value for key, value in guidance.items() if key != "example"}
         row.update({"mutation_mode": mutation_mode, "execution_mode": "asynchronous"})
         if self.requires_approval:
             auto = mutation_mode == "personal_auto"
@@ -170,6 +178,10 @@ class LibrarySearchInput(ActionInput):
     query: str = Field(min_length=1, max_length=500)
     limit: int = Field(default=20, ge=1, le=100)
     max_scanned: int = Field(default=5000, ge=1, le=50000)
+    match_mode: Literal["all", "any"] = Field(
+        default="all",
+        description="all returns every match. any returns one verified match for existence preflight and may stop early.",
+    )
     include: list[Literal["lyrics_summary"]] = Field(default_factory=list)
 
 
@@ -606,6 +618,8 @@ def _require_ok(payload: dict[str, Any], code: str, *, retryable: bool = False) 
 
 def _library_search(context: ActionContext, _operation: OperationRecord, model: LibrarySearchInput) -> ActionResult:
     kwargs = {"include": set(model.include)} if model.include else {}
+    if model.match_mode != "all":
+        kwargs["match_mode"] = model.match_mode
     return ActionResult(context.library_inspector.search_files(model.query, model.limit, model.max_scanned, **kwargs))
 
 
@@ -1553,9 +1567,129 @@ def build_registry() -> dict[str, Action]:
         ),
     ]
     for action in actions:
+        action.guidance = _action_guidance(action)
         if action.requires_approval:
             action.preview = lambda context, model, action_name=action.name: build_mutation_preview(context, model, action=action_name)
     return {action.name: action for action in actions}
+
+
+_ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
+    "library.search": {
+        "summary": "Search server-side audio paths and metadata for an existing track before acquisition.",
+        "preconditions": [
+            "Use the requested title and artist, adding album or version detail when available.",
+            "A partial result, warning, or failed operation does not establish that the track is absent.",
+        ],
+        "dependencies": [],
+        "returns": [
+            "results[].file_path, metadata, duration, and warnings",
+            "scanned_count, metadata_read_count, elapsed_seconds, partial, match_status, and warnings",
+        ],
+        "example": {
+            "input": {"query": "Example Artist - Example Song", "match_mode": "any"},
+            "request_id": "example-library-search-001",
+            "note": "Fictitious read-only example",
+        },
+    },
+    "library.read": {
+        "summary": "Read authoritative evidence for one server-side library path.",
+        "preconditions": ["file_path must come from the authenticated MusicOps library namespace."],
+        "dependencies": ["Use library.search or a prior operation result to obtain file_path."],
+        "returns": ["metadata, audio facts, lyrics and cover summaries selected by include"],
+        "example": {
+            "input": {"file_path": "Example Artist/Example Album/Example Song.flac"},
+            "request_id": "example-library-read-001",
+            "note": "Fictitious read-only example",
+        },
+    },
+    "metadata.search": {
+        "summary": "Find candidate canonical releases from configured metadata providers.",
+        "preconditions": ["Run local library preflight first when the request identifies a track."],
+        "dependencies": ["Use the selected candidate provider and release ID with metadata.fetch."],
+        "returns": ["provider-scoped release candidates and their provider identifiers"],
+    },
+    "metadata.fetch": {
+        "summary": "Fetch one bound canonical release manifest and optional cover evidence.",
+        "preconditions": ["Select one release from a succeeded metadata.search operation."],
+        "dependencies": ["Its manifest_sha256 and provider_track_id bind download.fetch and library.import.prepare."],
+        "returns": ["manifest, manifest_sha256, tracks, provider identifiers, and optional cover"],
+    },
+    "download.search": {
+        "summary": "Search the configured download provider for audio candidates after local preflight.",
+        "preconditions": ["Proceed only when local search is complete and no qualifying local track was accepted."],
+        "dependencies": ["Pass its operation ID and candidate index to download.fetch."],
+        "returns": ["candidate list, candidate identities, search_msg_id, and operation evidence"],
+    },
+    "download.fetch": {
+        "summary": "Transfer one selected provider candidate into MusicOps temporary storage.",
+        "preconditions": ["Require a succeeded download.search and the selected canonical metadata binding."],
+        "dependencies": [
+            "download.search.operation_id",
+            "metadata.fetch.result.manifest_sha256",
+            "metadata.fetch.result.manifest.tracks[].provider_track_id",
+        ],
+        "returns": ["temporary_file.id, file hash, selected quality, candidate identity, and warnings"],
+    },
+    "library.import.prepare": {
+        "summary": "Create normalized staged bytes from one downloaded temporary audio file.",
+        "preconditions": ["The download must be normalized_staged and its temporary source must still be available."],
+        "dependencies": ["Use temporary_file.id from download.fetch and the succeeded metadata.fetch manifest binding."],
+        "returns": ["staged_file.id, target_file_path, staged hash, canonical metadata, and warnings"],
+    },
+    "library.import": {
+        "summary": "Publish one server-generated staged artifact after collision and policy checks.",
+        "preconditions": ["Use the exact staged_file.id and target_file_path returned by library.import.prepare."],
+        "dependencies": ["Use manifest_sha256 from the same metadata.fetch evidence."],
+        "returns": ["verified publication result, read-back facts, and Navidrome refresh status"],
+    },
+    "library.update_lyrics": {
+        "summary": "Write exact lyric text to existing library files under the live mutation policy.",
+        "preconditions": [
+            "Obtain file_path from library.search or library.read and bind the intended text to the confirmed track identity.",
+            "Do not probe this mutation with placeholder lyrics; the server derives and verifies the submitted text hash.",
+        ],
+        "dependencies": ["Use successful library evidence or an explicit user-provided source to select each target file."],
+        "returns": ["per-file write result, derived lyric hash, read-back verification, and warnings"],
+        "example": {
+            "input": {
+                "items": [{
+                    "file_path": "Example Artist/Example Album/Example Song.flac",
+                    "lyrics": "[00:01.00]Fictitious example text",
+                }]
+            },
+            "request_id": "example-lyrics-update-001",
+            "note": "Fictitious mutation example. Follow the live mutation policy.",
+        },
+    },
+}
+
+
+def _action_guidance(action: Action) -> dict[str, Any]:
+    if action.risk in {"library_mutation", "permanent_delete"}:
+        side_effects = ["Writes or deletes files in the server-side music library under the live mutation policy."]
+    elif action.risk == "temporary_download":
+        side_effects = ["Downloads audio into server-side temporary storage; it does not publish a library file."]
+    elif action.risk == "temporary_mutation":
+        side_effects = ["Creates or updates server-side temporary artifacts; it does not publish a library file."]
+    elif action.risk == "external_service":
+        side_effects = ["Calls the configured external provider and may transmit the action's declared data class."]
+    else:
+        side_effects = ["Reads server-side MusicOps state without writing library files."]
+    guidance = {
+        "summary": f"Execute {action.name} asynchronously.",
+        "preconditions": ["Check availability in the live descriptor before submitting."],
+        "dependencies": [],
+        "side_effects": side_effects,
+        "returns": ["An operation with a terminal status and result or structured error."],
+    }
+    guidance.update(_ACTION_GUIDANCE_OVERRIDES.get(action.name, {}))
+    if action.requires_approval:
+        guidance["preconditions"] = list(guidance["preconditions"]) + [
+            "The live descriptor determines whether strict approval or personal_auto applies."
+        ]
+    return guidance
+
+
 
 
 def registry_digest(registry: dict[str, Action], _context: ActionContext | None = None) -> str:
