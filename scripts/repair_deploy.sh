@@ -85,7 +85,7 @@ rollback_on_failure() {
   exit "$status"
 }
 trap rollback_on_failure EXIT
-git -C "$REPOSITORY_ROOT" show "${BUILD_COMMIT}:musicops/docker-compose.prod.yml" > "$TEMPORARY_COMPOSE"
+git -C "$REPOSITORY_ROOT" show "${BUILD_COMMIT}:docker-compose.prod.yml" > "$TEMPORARY_COMPOSE"
 musicops_remote_copy_file "$TEMPORARY_COMPOSE" "$REMOTE_COMPOSE_TMP"
 RELEASE_STARTED=1
 musicops_remote_exec "set -euo pipefail; test -s '$REMOTE_COMPOSE_TMP'; mv -f '$REMOTE_COMPOSE_TMP' '$REMOTE_ROOT/docker-compose.v4.yml'"

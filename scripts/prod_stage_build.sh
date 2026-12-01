@@ -29,7 +29,7 @@ TEMPORARY_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TEMPORARY_ROOT"' EXIT
 CONTEXT_ROOT="$TEMPORARY_ROOT/context"
 mkdir -p "$CONTEXT_ROOT"
-git -C "$REPOSITORY_ROOT" archive --format=tar "${BUILD_COMMIT}:musicops" | tar -xf - -C "$CONTEXT_ROOT"
+git -C "$REPOSITORY_ROOT" archive --format=tar "${BUILD_COMMIT}" | tar -xf - -C "$CONTEXT_ROOT"
 if find "$CONTEXT_ROOT" -name '._*' -print -quit | grep -q .; then
   echo "archive_contains_appledouble_artifact" >&2
   exit 2
