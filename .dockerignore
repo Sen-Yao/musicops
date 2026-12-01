@@ -2,6 +2,7 @@
 !Dockerfile
 !pyproject.toml
 !README.md
+!.musicops-source-manifest
 !src/
 !src/**
 **/__pycache__
