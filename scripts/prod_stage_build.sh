@@ -42,8 +42,12 @@ BUILD_PYTHON="${MUSICOPS_BUILD_PYTHON:-$REPOSITORY_ROOT/.venv/bin/python}"
 if [[ ! -x "$BUILD_PYTHON" ]]; then
   BUILD_PYTHON="$(command -v python3)"
 fi
-ACTION_SCHEMA_DIGEST="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$CONTEXT_ROOT/src" "$BUILD_PYTHON" -c \
-  'from musicops.actions import build_registry, registry_digest; print(registry_digest(build_registry()))' | tr -d '\r')"
+if [[ -n "${MUSICOPS_ACTION_SCHEMA_DIGEST:-}" ]]; then
+  ACTION_SCHEMA_DIGEST="$MUSICOPS_ACTION_SCHEMA_DIGEST"
+else
+  ACTION_SCHEMA_DIGEST="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$CONTEXT_ROOT/src" "$BUILD_PYTHON" -c \
+    'from musicops.actions import build_registry, registry_digest; print(registry_digest(build_registry()))' | tr -d '\r')"
+fi
 if find "$CONTEXT_ROOT" \( -name '._*' -o -name '__pycache__' -o -name '*.pyc' \) -print -quit | grep -q .; then
   echo "generated_build_context_contains_stale_artifact" >&2
   exit 2
