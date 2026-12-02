@@ -44,7 +44,6 @@ musicops_remote_exec "
   test -s docker-compose.v4.yml
   test -s .env.runtime
   image_id=\"\$(docker inspect musicops --format '{{.Image}}')\"
-  test \"\$(docker image inspect \"\$image_id\" --format '{{index .Config.Labels \"org.senyaolab.musicops.image-kind\"}}')\" = application
   test \"\$(docker inspect musicops --format '{{.State.Status}}')\" = running
   test \"\$(docker inspect musicops --format '{{.State.Health.Status}}')\" = healthy
   if docker image inspect \"\$rollback_tag\" >/dev/null 2>&1; then
@@ -58,6 +57,11 @@ musicops_remote_exec "
   for value in \"\$previous_commit\" \"\$previous_tree\" \"\$previous_manifest\" \"\$previous_schema\"; do
     test -n \"\$value\" || { echo running_image_provenance_incomplete >&2; exit 2; }
   done
+  image_kind=\"\$(docker image inspect \"\$image_id\" --format '{{index .Config.Labels \"org.senyaolab.musicops.image-kind\"}}')\"
+  if test \"\$image_kind\" != application; then
+    image_revision=\"\$(docker image inspect \"\$image_id\" --format '{{index .Config.Labels \"org.opencontainers.image.revision\"}}')\"
+    test \"\$image_revision\" = \"\$previous_commit\"
+  fi
   docker tag \"\$image_id\" \"\$rollback_tag\"
   rollback_tag_created=1
 
