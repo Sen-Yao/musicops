@@ -94,6 +94,9 @@ musicops_remote_exec "
   set -euo pipefail
   cd '$REMOTE_ROOT'
   test -s .env.runtime
+  if docker inspect musicops >/dev/null 2>&1; then
+    docker rm -f musicops
+  fi
   MUSICOPS_IMAGE='$IMAGE_ID' MUSICOPS_IMAGE_ID='$IMAGE_ID' docker compose --env-file .env.runtime -f docker-compose.v4.yml up -d --force-recreate --no-deps musicops
   for attempt in \$(seq 1 60); do
     if curl -fsS http://127.0.0.1:8086/health/ready >/dev/null; then

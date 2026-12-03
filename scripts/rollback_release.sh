@@ -68,6 +68,9 @@ musicops_remote_exec "
   mv -f \"\$compose_tmp\" \"\$remote_root/docker-compose.v4.yml\"
   mv -f \"\$env_tmp\" \"\$remote_root/.env.runtime\"
   cd \"\$remote_root\"
+  if docker inspect musicops >/dev/null 2>&1; then
+    docker rm -f musicops
+  fi
   MUSICOPS_IMAGE=\"\$image_id\" MUSICOPS_IMAGE_ID=\"\$image_id\" \\
     docker compose --env-file .env.runtime -f docker-compose.v4.yml \\
       up -d --force-recreate --no-deps musicops
