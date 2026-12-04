@@ -19,6 +19,23 @@ def _client_with_results(results):
     return client
 
 
+def test_index_search_preserves_audio_properties_and_marks_paths(monkeypatch):
+    xml = """<subsonic-response xmlns="http://subsonic.org/restapi" status="ok"><searchResult3>
+      <song title="Hello" path="Adele/25/moved.mp3" duration="295" bitRate="320"
+            samplingRate="44100" bitDepth="0" suffix="mp3" size="13468156"/>
+      <song title="Example" bitDepth="24" bitRate="invalid"/>
+    </searchResult3></subsonic-response>"""
+    client = NavidromeClient()
+    monkeypatch.setattr(client, "_request_text", lambda *_args: xml)
+    evidence = client.db_search_evidence("Adele")
+    assert evidence["evidence_source"] == "navidrome_index"
+    assert evidence["path_kind"] == "index_record"
+    hello, other = evidence["results"]
+    fields = ("bitRate", "samplingRate", "bitDepth", "suffix", "size", "duration", "path")
+    assert [hello[field] for field in fields] == [320, 44100, None, "mp3", 13468156, 295, "Adele/25/moved.mp3"]
+    assert [other[field] for field in fields] == [None, None, 24, None, None, None, ""]
+
+
 def test_path_evidence_rejects_metadata_match_at_a_different_path():
     client = _client_with_results([
         {"path": "Artist/Album/The Real Her.mp3", **EXPECTED_METADATA},

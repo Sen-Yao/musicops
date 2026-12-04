@@ -90,6 +90,11 @@ class NavidromeClient:
                     "album": song.get("album") or "",
                     "duration": _safe_int(song.get("duration")),
                     "path": song.get("path") or "",
+                    "bitRate": _positive_int(song.get("bitRate")),
+                    "samplingRate": _positive_int(song.get("samplingRate")),
+                    "bitDepth": _positive_int(song.get("bitDepth")),
+                    "suffix": song.get("suffix") or None,
+                    "size": _positive_int(song.get("size")),
                     "coverArt": song.get("coverArt") or "",
                     "coverArtId": song.get("coverArt") or "",
                     "albumId": song.get("albumId") or "",
@@ -185,7 +190,11 @@ class NavidromeClient:
             songs = self.search_songs(query, count=bounded_limit)
         except Exception as exc:
             return {"ok": False, "error_type": exc.__class__.__name__, "detail": str(exc), "results": [], "result_count": 0, "limit": bounded_limit}
-        return {"ok": True, "query": query, "limit": bounded_limit, "result_count": len(songs), "results": songs}
+        return {
+            "ok": True, "query": query, "limit": bounded_limit,
+            "evidence_source": "navidrome_index", "path_kind": "index_record",
+            "result_count": len(songs), "results": songs,
+        }
 
     def path_evidence(
         self,
@@ -324,6 +333,11 @@ class NavidromeClient:
         except Exception as exc:
             return {"present": False, "cover_art_id": cover_id, "error_type": exc.__class__.__name__}
         return {"present": False, "cover_art_id": cover_id}
+
+
+def _positive_int(value: Any) -> int | None:
+    number = _safe_int(value)
+    return number if number is not None and number > 0 else None
 
 
 def _safe_int(value: Any) -> int | None:
