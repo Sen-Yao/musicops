@@ -175,7 +175,9 @@ class NoInput(ActionInput):
 
 
 class LibrarySearchInput(ActionInput):
-    query: str = Field(min_length=1, max_length=500)
+    query: str | None = Field(default=None, min_length=1, max_length=500, description="Legacy text or a MusicOps file path.")
+    title: str | None = Field(default=None, min_length=1, max_length=500, description="Exact track title. Supply with artist in place of query.")
+    artist: str | None = Field(default=None, min_length=1, max_length=500, description="Exact track artist. Supply with title in place of query.")
     limit: int = Field(default=20, ge=1, le=100)
     max_scanned: int = Field(default=5000, ge=1, le=50000)
     match_mode: Literal["all", "any"] = Field(
@@ -183,6 +185,14 @@ class LibrarySearchInput(ActionInput):
         description="all returns every match. any returns one verified match for existence preflight and may stop early.",
     )
     include: list[Literal["lyrics_summary"]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_search_selector(self) -> LibrarySearchInput:
+        if self.title is None and self.artist is None and self.query is not None:
+            return self
+        if self.query is None and (self.title or "").strip() and (self.artist or "").strip():
+            return self
+        raise ValueError("supply query or both title and artist")
 
 
 class LibraryReadInput(ActionInput):
@@ -620,7 +630,9 @@ def _library_search(context: ActionContext, _operation: OperationRecord, model: 
     kwargs = {"include": set(model.include)} if model.include else {}
     if model.match_mode != "all":
         kwargs["match_mode"] = model.match_mode
-    return ActionResult(context.library_inspector.search_files(model.query, model.limit, model.max_scanned, **kwargs))
+    if model.title is not None:
+        kwargs.update(title=model.title, artist=model.artist)
+    return ActionResult(context.library_inspector.search_files(model.query or "", model.limit, model.max_scanned, **kwargs))
 
 
 def _library_read(context: ActionContext, _operation: OperationRecord, model: LibraryReadInput) -> ActionResult:
@@ -1577,7 +1589,8 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.search": {
         "summary": "Search server-side audio paths and metadata for an existing track before acquisition.",
         "preconditions": [
-            "Use the requested title and artist, adding album or version detail when available.",
+            "Send title and artist separately for exact tag matching. Legacy query still searches paths or text.",
+            "Use match_mode any for one verified match. Use all to inspect alternatives and check search_exhaustive.",
             "A partial result, warning, or failed operation does not establish that the track is absent.",
         ],
         "dependencies": [],
@@ -1586,19 +1599,35 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "scanned_count, metadata_read_count, elapsed_seconds, partial, match_status, and warnings",
         ],
         "example": {
-            "input": {"query": "Example Artist - Example Song", "match_mode": "any"},
+            "input": {"title": "Example Song", "artist": "Example Artist", "match_mode": "any"},
             "request_id": "example-library-search-001",
             "note": "Fictitious read-only example",
         },
     },
     "library.read": {
         "summary": "Read authoritative evidence for one server-side library path.",
-        "preconditions": ["file_path must come from the authenticated MusicOps library namespace."],
-        "dependencies": ["Use library.search or a prior operation result to obtain file_path."],
-        "returns": ["metadata, audio facts, lyrics and cover summaries selected by include"],
+        "preconditions": ["Use a confirmed MusicOps file_path. A Navidrome index path can be stale."],
+        "dependencies": ["Use library.search or a prior MusicOps file operation to obtain file_path."],
+        "returns": [
+            "exists and selected evidence for the current file",
+            "audio.evidence_source=live_file, bitrate_bps, sample_rate_hz, bit_depth, and bitrate_mode when audio is selected and the file exists. Unknown properties are null.",
+        ],
         "example": {
-            "input": {"file_path": "Example Artist/Example Album/Example Song.flac"},
+            "input": {"file_path": "Example Song - Example Artist.flac", "include": ["audio"]},
             "request_id": "example-library-read-001",
+            "note": "Fictitious read-only example",
+        },
+    },
+    "navidrome.search": {
+        "summary": "Search the Navidrome index for track identity and indexed audio quality.",
+        "returns": [
+            "evidence_source=navidrome_index, path_kind=index_record. An indexed path may no longer exist on disk.",
+            "results[].bitRate (kbps), samplingRate (Hz), bitDepth (bits per sample), suffix, size (bytes), duration (seconds), and path.",
+            "Missing or invalid audio properties are null. Missing path remains an empty string.",
+        ],
+        "example": {
+            "input": {"query": "Example Song Example Artist", "limit": 10},
+            "request_id": "example-navidrome-search-001",
             "note": "Fictitious read-only example",
         },
     },

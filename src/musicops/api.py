@@ -529,7 +529,8 @@ def create_app(
                     "errors": exc.errors(include_context=False, include_input=False),
                 },
             )
-        normalized_input = validated.model_dump(mode="json")
+        # Keep previously stored library.search inputs identical for request_id retries.
+        normalized_input = validated.model_dump(mode="json", exclude_none=action.name == "library.search")
         availability, reason = action.availability(context)
         if availability == "unavailable":
             return JSONResponse(status_code=503, content={"ok": False, "detail": "action_unavailable", "reason": reason})

@@ -164,14 +164,18 @@ class LibraryInspector:
         self, query: str, limit: int = 20, max_scanned: int = 5000, *,
         include: set[str] | list[str] | tuple[str, ...] | None = None,
         match_mode: Literal["all", "any"] = "all",
+        title: str | None = None,
+        artist: str | None = None,
     ) -> dict[str, Any]:
         started = perf_counter()
         query = (query or "").strip()
+        identity = {"title": title.strip(), "artist": artist.strip()} if title and artist else {}
+        normalized_identity = {field: _normalized_search_text(value) for field, value in identity.items()}
         if match_mode not in {"all", "any"}:
             match_mode = "all"
         bounded_limit = max(1, min(int(limit), 100))
         bounded_max_scanned = max(1, min(int(max_scanned), 50000))
-        if not query:
+        if not query and not identity:
             return {
                 "ok": False,
                 "error_type": "empty_query",
@@ -204,6 +208,7 @@ class LibraryInspector:
             return {
                 "ok": True,
                 "query": query,
+                **identity,
                 "match_mode": match_mode,
                 "limit": bounded_limit,
                 "max_scanned": bounded_max_scanned,
@@ -220,7 +225,7 @@ class LibraryInspector:
             }
 
         exact_path: Path | None = None
-        if "/" in query or "\\" in query:
+        if not identity and ("/" in query or "\\" in query):
             try:
                 candidate_path = self._resolve(query.replace("\\", "/"))
             except ValueError:
@@ -289,6 +294,7 @@ class LibraryInspector:
             return {
                 "ok": True,
                 "query": query,
+                **identity,
                 "match_mode": match_mode,
                 "limit": bounded_limit,
                 "max_scanned": bounded_max_scanned,
@@ -306,6 +312,18 @@ class LibraryInspector:
                 "results": results,
             }
 
+        def is_filename_candidate(rel: str) -> bool:
+            if normalized_identity:
+                path_text = _normalized_search_text(rel)
+                return all(value in path_text for value in normalized_identity.values())
+            return _matches_search_query([rel], query, match_mode="any")
+
+        def matches_metadata(metadata: dict[str, Any], *paths: str) -> bool:
+            if normalized_identity:
+                return all(_normalized_search_text(metadata.get(field)) == value for field, value in normalized_identity.items())
+            values = [str(value) for value in metadata.values() if value not in (None, "")]
+            return _matches_search_query([*paths, *values], query, match_mode=match_mode)
+
         if match_mode == "any" and exact_path is None:
             audio_paths: list[Path] = []
             evaluated_paths: set[Path] = set()
@@ -321,15 +339,11 @@ class LibraryInspector:
                 scanned_count += 1
                 audio_paths.append(path)
                 rel = path.relative_to(self.library_root).as_posix()
-                if not _matches_search_query([rel], query, match_mode="any"):
+                if not is_filename_candidate(rel):
                     continue
                 rel, evidence = read_evidence(path)
                 evaluated_paths.add(path)
-                if evidence.get("ok") is not False and evidence.get("exists") and _matches_search_query(
-                    [str(value) for value in (evidence.get("metadata") or {}).values()],
-                    query,
-                    match_mode="any",
-                ):
+                if evidence.get("ok") is not False and evidence.get("exists") and matches_metadata(evidence.get("metadata") or {}):
                     results.append(build_result(path, rel, evidence))
                     candidate_found = True
                     search_strategy = "filename_candidate"
@@ -348,13 +362,9 @@ class LibraryInspector:
                 rel, evidence = read_evidence(path)
                 if evidence.get("ok") is False or not evidence.get("exists"):
                     continue
-                if _matches_search_query(
-                    [str(value) for value in (evidence.get("metadata") or {}).values()],
-                    query,
-                    match_mode="any",
-                ):
+                if matches_metadata(evidence.get("metadata") or {}):
                     results.append(build_result(path, rel, evidence))
-                    break
+                    return response(exhaustive=not normalized_identity)
             return response(exhaustive=True)
 
         for path in paths:
@@ -372,10 +382,9 @@ class LibraryInspector:
                 break
             rel, evidence = read_evidence(path)
             metadata = evidence.get("metadata") or {}
-            searchable = [rel, *[str(value) for value in metadata.values() if value not in (None, "")]]
             if evidence.get("ok") is False:
                 continue
-            if exact_path is None and not _matches_search_query(searchable, query, match_mode="all"):
+            if exact_path is None and not matches_metadata(metadata, rel):
                 continue
             results.append(build_result(path, rel, evidence))
         return response(exhaustive=not partial)
@@ -673,6 +682,17 @@ class LibraryInspector:
             else {"requested": False}
         )
         duration_seconds = _duration_seconds(audio) if "audio" in requested else None
+        audio_properties = {}
+        if "audio" in requested:
+            info = getattr(audio, "info", None)
+            mode = str(getattr(info, "bitrate_mode", "")).removeprefix("BitrateMode.")
+            audio_properties["audio"] = {
+                "evidence_source": "live_file",
+                "bitrate_bps": _positive_audio_value(info, "bitrate"),
+                "sample_rate_hz": _positive_audio_value(info, "sample_rate"),
+                "bit_depth": _positive_audio_value(info, "bits_per_sample"),
+                "bitrate_mode": mode.lower() if mode in {"CBR", "VBR", "ABR"} else None,
+            }
 
         lyrics_info: dict[str, Any] = {
             "present": bool(lyrics_text),
@@ -693,6 +713,7 @@ class LibraryInspector:
             "format": resolved.suffix.lower().lstrip("."),
             "duration_seconds": duration_seconds,
             "duration": _format_duration(duration_seconds),
+            **audio_properties,
             "warnings": warnings,
         }
 
@@ -1927,6 +1948,11 @@ def _album_repair_plan(local_tracks: list[dict[str, Any]], canonical_tracks: lis
         "out_of_scope_findings": out_of_scope,
         "requires_user_confirmation": True,
     }
+
+
+def _positive_audio_value(info: Any, field: str) -> int | None:
+    value = getattr(info, field, None)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
 def _duration_seconds(audio: Any) -> int | None:

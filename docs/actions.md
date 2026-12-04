@@ -53,11 +53,24 @@ is `none`, `explicit_intent_sufficient`, or
 `explicit_preview_approval`. Configured processor actions identify their
 data-handling boundary.
 
-`library.search` keeps `match_mode: "all"` as its default and returns every
-matching file up to the requested limit. Use `match_mode: "any"` for a
-download-preflight existence check. The result reports `match_status` as
+`library.search` accepts either the existing `query` string or a structured
+`title` and `artist` pair. Structured matching compares the normalized title
+and artist tags separately. Default `match_mode: "all"` returns matching
+files up to the requested limit. Use `match_mode: "any"` for a
+download-preflight existence check. It tries filename candidates first and
+verifies their tags. The result reports `match_status` as
 `found`, `not_found`, or `inconclusive`. An absence decision requires
 `search_exhaustive: true` with no warning or partial scan state.
+
+`navidrome.search` returns index evidence with `path_kind: "index_record"`.
+Indexed paths can be stale. The result rows provide `bitRate` in kbps,
+`samplingRate` in Hz, `bitDepth` in bits per sample, `suffix`, `size` in bytes,
+`duration` in seconds, and `path`. Unavailable audio properties are null.
+
+`library.read` with `include: ["audio"]` uses a confirmed MusicOps file path
+and returns `audio.evidence_source: "live_file"`, `bitrate_bps`,
+`sample_rate_hz`, `bit_depth`, and `bitrate_mode` when the file exists.
+Unknown properties are null. An absent path returns `exists: false`.
 
 ## Normalized Import
 

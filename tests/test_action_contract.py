@@ -18,6 +18,23 @@ EXPECTED_ACTIONS = {
 }
 
 
+def test_structured_library_search_keeps_legacy_request_replay_compatible(tmp_path):
+    app = create_app(tmp_path, TOKEN, start_worker=False)
+    existing, _ = app.state.store.create_operation(
+        action="library.search",
+        input={"query": "Legacy", "limit": 20, "max_scanned": 5000, "match_mode": "all", "include": []},
+        request_id="legacy-search-001",
+        max_attempts=2,
+    )
+    with TestClient(app) as client:
+        replay = submit(client, "library.search", {"query": "Legacy"}, "legacy-search-001")
+        assert replay.status_code == 200
+        assert replay.json()["operation"]["operation_id"] == existing.id
+        structured = {"title": "Last Christmas", "artist": "Taylor Swift", "match_mode": "any"}
+        assert submit(client, "library.search", structured, "structured-search-001").status_code == 202
+        assert submit(client, "library.search", {"title": "Last Christmas"}, "incomplete-search-001").status_code == 422
+
+
 def test_action_catalog_is_authenticated_complete_and_manager_free(tmp_path):
     app = create_app(tmp_path, TOKEN)
     with TestClient(app) as client:
