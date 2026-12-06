@@ -86,7 +86,8 @@ class ReplayTelegram:
             ))
         return messages
 
-    async def send_message(self, _bot, query):
+    async def send_message(self, _bot, query, *, parse_mode):
+        assert parse_mode is None
         self.sent.append(query)
         sent, *new = self.on_search
         self.messages[sent.id] = sent
@@ -118,7 +119,7 @@ def replay(tmp_path, monkeypatch):
     telegram = ReplayTelegram()
     provider = TelethonVmomoClient(tmp_path / "test.session", "1", "unused")
 
-    async def client():
+    async def client(**_kwargs):
         return telegram
 
     monkeypatch.setattr(provider, "_client", client)
@@ -324,3 +325,124 @@ def test_synthetic_no_duration_omits_average_rate(replay):
     assert described["duration"]["source"] is None
     assert described["estimated_average_kbps"] is None
     assert described["estimate_basis"] is None
+
+
+def test_real_p1_page_turn_action_reuses_message_id_and_stales_original_reference(replay, tmp_path, monkeypatch):
+    provider, telegram = replay
+    monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
+    first, second = telegram.load("p1-pagination")
+    telegram.messages[first.id] = first
+    seed = provider._search_result(first, provider._parse_candidates(first), QUERY)
+    assert seed["page"]["has_next"] and not seed["page"]["has_previous"]
+    assert seed["candidates"][0]["same_name_indexes"] == [2]
+    assert "TMEA" in seed["candidates"][8]["version_text"]
+    app = create_app(tmp_path / "isolated-api", TOKEN, vmomo_client=provider)
+    old, _ = app.state.store.create_operation(action="download.search", input={"query": QUERY}, request_id="first")
+    app.state.store.finish(old.id, status="succeeded", result=seed)
+    telegram.on_click[(first.id, "下一页")] = [second]
+    with TestClient(app) as client:
+        page_body = {"page": {"search_operation_id": old.id, "direction": "next"}}
+        response = submit(client, "download.search", page_body, "turn-once")
+        turned_id = response.json()["operation"]["operation_id"]
+        turned = wait_for_operation(client, turned_id)
+        assert turned["status"] == "succeeded", turned
+        result = turned["result"]
+        assert result["page"]["number"] == 2
+        assert result["page"]["has_previous"]
+        assert result["page"]["msg_id"] == seed["page"]["msg_id"]
+        assert result["page"]["version"] != seed["page"]["version"]
+        assert result["candidates"][0]["candidate_ref"] != seed["candidates"][0]["candidate_ref"]
+        same_request = submit(client, "download.search", page_body, "turn-once")
+        assert same_request.status_code == 200
+        assert same_request.json()["operation"]["operation_id"] == turned_id
+        inspect_body = {"search_operation_id": old.id, "candidate_ref": seed["candidates"][0]["candidate_ref"]}
+        stale = submit(client, "download.inspect", inspect_body, "stale-inspection")
+        stale = wait_for_operation(client, stale.json()["operation"]["operation_id"])
+        assert stale["error"]["code"] == "stale_candidate"
+    assert telegram.clicks == [(first.id, "下一页")]
+    assert telegram.sent == []
+
+
+def test_synthetic_inspection_preserves_unattributed_documents(replay):
+    provider, telegram = replay
+    rows = telegram.load("p2-quality")
+    page, default = rows[1:3]
+    first, second = rows[7:9]
+    for msg in (first, second):
+        msg.document.mime_type = "audio/x-flac"
+        msg.document.attributes = []
+        msg.message = ""
+    telegram.messages[page.id] = page
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [default, first, second]
+    result = observe(provider, page)
+    assert result["error"] == "ambiguous_media"
+    assert len(result["default_media_candidates"]) == 3
+    assert result["default_media_candidates"][1]["declared"]["title"] is None
+    assert not telegram.downloads
+
+
+def test_synthetic_sq_with_one_explicit_reply_is_attributable(replay):
+    provider, telegram = replay
+    rows = telegram.load("p2-quality")
+    page, default, wrong, target, other = rows[5:10]
+    target.reply_to_msg_id = default.id
+    telegram.messages[page.id] = page
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [default]
+    telegram.on_click[(default.id, "SQ")] = [wrong, target, other]
+    result = observe(provider, page, "SQ")
+    assert result["success"]
+    assert result["selected_media"]["association"] == "reply_to_source"
+    assert len(telegram.clicks) == 2
+
+
+def test_replay_audio_only_with_legacy_inputs_requires_a_trusted_search(replay, tmp_path, monkeypatch):
+    provider, telegram = replay
+    monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
+    sent, page, default, *_ = telegram.load("p2-quality")
+    default.file.size = len(b"fixture")
+    telegram.on_search = [sent, page]
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [default]
+    app = create_app(tmp_path / "isolated-api", TOKEN, vmomo_client=provider)
+    with TestClient(app) as client:
+        body = {
+            "operation_profile": "audio_only", "search_msg_id": page.id, "candidate_index": 1,
+            "vmomo_quality": "default", "expected_album": "JJ陆",
+        }
+        failed = submit(client, "download.fetch", body, "audio-unbound")
+        unbound = wait_for_operation(client, failed.json()["operation"]["operation_id"])
+        assert unbound["error"]["code"] == "candidate_binding_required"
+        assert telegram.clicks == []
+        search = submit(client, "download.search", {"query": QUERY}, "audio-search")
+        assert wait_for_operation(client, search.json()["operation"]["operation_id"])["status"] == "succeeded"
+        fetch = submit(client, "download.fetch", body, "audio-bound")
+        staged = wait_for_operation(client, fetch.json()["operation"]["operation_id"])
+        assert staged["status"] == "succeeded", staged
+        assert staged["result"]["temporary_file"]["size"] == len(b"fixture")
+    assert telegram.downloads == 1
+
+
+def test_synthetic_telegram_client_does_not_retry_bot_mutations(tmp_path, monkeypatch):
+    observed = []
+
+    class FakeTelegramClient:
+        def __init__(self, *_args, **options):
+            observed.append(options)
+
+        async def connect(self):
+            pass
+
+        async def is_user_authorized(self):
+            return True
+
+    monkeypatch.setattr("telethon.TelegramClient", FakeTelegramClient)
+    provider = TelethonVmomoClient(tmp_path / "test.session", "1", "unused")
+    asyncio.run(provider._client(interaction=True))
+    asyncio.run(provider._client())
+    assert observed[0]["request_retries"] == 0
+    assert observed[0]["auto_reconnect"] is False
+    assert "request_retries" not in observed[1]
+
+
+def test_synthetic_password_callback_is_not_selectable():
+    protected = SimpleNamespace(data=b"fixture", button=SimpleNamespace(type=SimpleNamespace(requires_password=True)))
+    assert TelethonVmomoClient._callback(protected) == b""

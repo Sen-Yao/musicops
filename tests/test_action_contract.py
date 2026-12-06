@@ -35,6 +35,33 @@ def test_structured_library_search_keeps_legacy_request_replay_compatible(tmp_pa
         assert submit(client, "library.search", {"title": "Last Christmas"}, "incomplete-search-001").status_code == 422
 
 
+def test_legacy_download_operation_idempotency(tmp_path):
+    from musicops.actions import DownloadFetchInput
+
+    class Available:
+        def availability(self):
+            return "available", ""
+
+    app = create_app(tmp_path, TOKEN, start_worker=False, vmomo_client=Available())
+    old_fetch = {"search_msg_id": 17, "candidate_index": 1, "vmomo_quality": "HQ", "operation_profile": "audio_only"}
+    normalized = DownloadFetchInput.model_validate(old_fetch).model_dump(exclude={"candidate_ref", "expected_album"})
+    old_search = {"query": "Example query", "timeout": 90}
+    cases = [
+        ("download.fetch", old_fetch, normalized),
+        ("download.search", {"query": "Example query"}, old_search),
+    ]
+    with TestClient(app) as client:
+        for action, request, stored in cases:
+            existing, _ = app.state.store.create_operation(action=action, input=stored, request_id=action)
+            response = submit(client, action, request, action)
+            assert response.status_code == 200, response.text
+            assert response.json()["operation"]["operation_id"] == existing.id
+        forbidden = submit(client, "download.search", {
+            "query": "Example query", "page": {"search_operation_id": "old", "direction": "next"},
+        }, "conflicting-routing")
+        assert forbidden.status_code == 422
+
+
 def test_action_catalog_is_authenticated_complete_and_manager_free(tmp_path):
     app = create_app(tmp_path, TOKEN)
     with TestClient(app) as client:

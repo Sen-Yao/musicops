@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 
-from musicops.identity import compare_track_identities, identity_key
+from musicops.identity import compare_track_identities, identity_key, normalize_artist_identity, normalize_identity_text
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -25,6 +25,10 @@ CancelCheck = Callable[[], bool]
 class VmomoClient(Protocol):
     def availability(self) -> tuple[str, str]: ...
     def search(self, query: str, timeout: int = 90) -> dict[str, Any]: ...
+    def turn_page(
+        self, page: dict[str, Any], direction: str, timeout: int = 90,
+        cancel_requested: CancelCheck | None = None,
+    ) -> dict[str, Any]: ...
     def request_media(
         self,
         search_msg_id: int,
@@ -118,6 +122,12 @@ class UnconfiguredVmomoClient:
     def search(self, query: str, timeout: int = 90) -> dict[str, Any]:
         self._raise()
 
+    def turn_page(
+        self, page: dict[str, Any], direction: str, timeout: int = 90,
+        cancel_requested: CancelCheck | None = None,
+    ) -> dict[str, Any]:
+        self._raise()
+
     def request_media(
         self,
         search_msg_id: int,
@@ -127,6 +137,9 @@ class UnconfiguredVmomoClient:
         timeout: int = 120,
         on_progress: ProgressCallback | None = None,
         cancel_requested: CancelCheck | None = None,
+        *,
+        expected_candidate: dict[str, Any] | None = None,
+        expected_album: str = "",
     ) -> dict[str, Any]:
         self._raise()
 
@@ -139,6 +152,8 @@ class UnconfiguredVmomoClient:
         deadline_monotonic: float | None = None,
         on_progress: ProgressCallback | None = None,
         cancel_requested: CancelCheck | None = None,
+        *,
+        expected_media_version: str | None = None,
     ) -> dict[str, Any]:
         self._raise()
 
@@ -220,10 +235,13 @@ class TelethonVmomoClient:
         with self._lock:
             return asyncio.run(coro)
 
-    async def _client(self):
+    async def _client(self, *, interaction: bool = False):
         from telethon import TelegramClient  # type: ignore
 
-        client = TelegramClient(str(self.session_path), int(self.api_id), self.api_hash, proxy=self.proxy)
+        # Telethon can retry a request or reconnect and resend it. The outcome
+        # of a Bot callback with a lost ACK must be determined from observations.
+        options = {"request_retries": 0, "raise_last_call_error": True, "auto_reconnect": False} if interaction else {}
+        client = TelegramClient(str(self.session_path), int(self.api_id), self.api_hash, proxy=self.proxy, **options)
         await client.connect()
         if not await client.is_user_authorized():
             await client.disconnect()
@@ -239,7 +257,8 @@ class TelethonVmomoClient:
     def _callback(button: Any) -> bytes:
         data = getattr(button, "data", None)
         native = getattr(button, "button", button)
-        if isinstance(data, bytes) and not getattr(native, "requires_password", False):
+        callback_type = getattr(native, "type", native)
+        if isinstance(data, bytes) and not getattr(callback_type, "requires_password", False):
             return data
         return b""
 
@@ -266,6 +285,15 @@ class TelethonVmomoClient:
                 if type(attr).__name__ == "DocumentAttributeAudio" and not getattr(attr, "voice", False)
             ),
             None,
+        )
+
+    def _is_audio_document(self, msg: Any) -> bool:
+        document = getattr(msg, "document", None)
+        if self._audio(msg) is not None:
+            return True
+        return bool(
+            document and str(getattr(document, "mime_type", "")).startswith("audio/")
+            and not any(getattr(attr, "voice", False) for attr in document.attributes)
         )
 
     def _version(self, msg: Any) -> str:
@@ -321,8 +349,11 @@ class TelethonVmomoClient:
                 continue
             position, button = controls[index]
             callback = self._callback(button)
+            version = re.search(r"\s*(\([^()]+\)|（[^（）]+）|\[[^\[\]]+\])\s*$", parts[0])
             rows.append({
                 "index": index,
+                "display_text": body,
+                "version_text": version[1] if version else None,
                 "title": parts[0].strip(),
                 "artist": parts[1].strip(),
                 "song_id": hashlib.sha1(callback).hexdigest()[:16],
@@ -332,7 +363,20 @@ class TelethonVmomoClient:
             })
         # A repeated ordinal in the text cannot reliably name one candidate.
         indices = [row["index"] for row in rows]
-        return [row for row in rows if indices.count(row["index"]) == 1]
+        unique = [row for row in rows if indices.count(row["index"]) == 1]
+        for row in unique:
+            row["same_name_indexes"] = [
+                other["index"] for other in unique
+                if other["index"] != row["index"] and self._same_name(row, other)
+            ]
+        return unique
+
+    @staticmethod
+    def _same_name(first: dict[str, Any], second: dict[str, Any]) -> bool:
+        return (
+            normalize_identity_text(first["title"]) == normalize_identity_text(second["title"])
+            and normalize_artist_identity(first["artist"]) == normalize_artist_identity(second["artist"])
+        )
 
     def _file_info(self, msg: Any) -> dict[str, Any]:
         file_obj = getattr(msg, "file", None)
@@ -385,11 +429,38 @@ class TelethonVmomoClient:
         )
         return (match[1], int(match[2])) if match else None
 
+    def _page_controls(self, msg: Any) -> dict[str, tuple[int, int]]:
+        labels = {"previous": "上一页", "next": "下一页"}
+        controls = {}
+        for direction, label in labels.items():
+            matches = [
+                position for position, button in self._buttons(msg)
+                if getattr(button, "text", "").strip() == label and self._callback(button)
+            ]
+            if len(matches) == 1:
+                controls[direction] = matches[0]
+        return controls
+
+    def _search_result(self, msg: Any, candidates: list[dict[str, Any]], query: str) -> dict[str, Any]:
+        header = self._page_header(msg)
+        number = header[1] if header else None
+        controls = self._page_controls(msg) if number is not None else {}
+        return {
+            "success": True,
+            "query": query,
+            "candidates": candidates,
+            "page": {
+                "query": query, "msg_id": msg.id, "version": candidates[0]["page_version"], "number": number,
+                "has_previous": "previous" in controls and number > 1,
+                "has_next": "next" in controls,
+            },
+        }
+
     def search(self, query: str, timeout: int = 90) -> dict[str, Any]:
         async def _search():
-            client = await self._client()
+            client = await self._client(interaction=True)
             try:
-                sent = await client.send_message(self.bot, query)
+                sent = await client.send_message(self.bot, query, parse_mode=None)
                 while True:
                     async for msg in client.iter_messages(self.bot, limit=20, min_id=sent.id):
                         if not self._is_incoming(msg):
@@ -403,10 +474,7 @@ class TelethonVmomoClient:
                             continue
                         candidates = self._parse_candidates(msg)
                         if candidates:
-                            return {
-                                "success": True, "query": query, "sent_msg_id": sent.id,
-                                "candidates": candidates,
-                            }
+                            return {"sent_msg_id": sent.id, **self._search_result(msg, candidates, query)}
                     await asyncio.sleep(self._POLL_SECONDS)
             finally:
                 await client.disconnect()
@@ -419,6 +487,62 @@ class TelethonVmomoClient:
                 return {"success": False, "query": query, "candidates": [], **error}
 
         return self._run(_bounded_search())
+
+    def turn_page(
+        self, page: dict[str, Any], direction: str, timeout: int = 90,
+        cancel_requested: CancelCheck | None = None,
+    ) -> dict[str, Any]:
+        interaction: dict[str, Any] = {}
+        result: dict[str, Any] = {"provider": "vmomo", "interactions": {"page": interaction}}
+
+        def fail(error: str) -> dict[str, Any]:
+            return {**result, "success": False, "error": error, "failure_stage": "pagination"}
+
+        async def _turn(deadline):
+            client = await self._client(interaction=True)
+            try:
+                if _cancelled(cancel_requested):
+                    return fail("operation_cancelled")
+                source = await client.get_messages(self.bot, ids=page["msg_id"])
+                if not self._is_incoming(source) or self._version(source) != page["version"]:
+                    return fail("stale_provider_page")
+                header = self._page_header(source)
+                position = self._page_controls(source).get(direction)
+                if not header or position is None or (direction == "previous" and header[1] <= 1):
+                    return fail("pagination_unavailable")
+                page_query, number = header
+                target = number + (1 if direction == "next" else -1)
+
+                def expected(msg):
+                    if msg.id != source.id and self._reply_to(msg) != source.id:
+                        return False
+                    return self._page_header(msg) == (page_query, target) and bool(self._parse_candidates(msg))
+
+                pages = await self._click_and_observe(
+                    client, source, position, deadline, expected, cancel_requested, interaction,
+                )
+                if _cancelled(cancel_requested):
+                    return fail("operation_cancelled")
+                if interaction.get("error"):
+                    return fail("stale_provider_page")
+                if not interaction.get("observation_complete") or not pages:
+                    return fail("provider_timeout")
+                if len(pages) != 1:
+                    return fail("ambiguous_provider_page")
+                current = pages[0]
+                return {**result, **self._search_result(current, self._parse_candidates(current), page["query"])}
+            finally:
+                await client.disconnect()
+
+        async def _bounded_turn():
+            deadline = time.monotonic() + timeout
+            try:
+                return await asyncio.wait_for(_turn(deadline), timeout=timeout)
+            except Exception as exc:
+                diagnostic = _safe_provider_error(exc)
+                return {**fail(diagnostic["error"]), "provider_error": diagnostic}
+
+        return self._run(_bounded_turn())
 
     async def _click_and_observe(
         self, client, source, position, deadline, interested, cancel_requested, interaction,
@@ -441,7 +565,7 @@ class TelethonVmomoClient:
         async def click():
             try:
                 answer = await button.click()
-                interaction["callback_ack"] = "received" if answer is not None else "unavailable"
+                interaction["callback_ack"] = "received" if answer is not None else "timeout"
             except Exception as exc:
                 interaction["callback_ack"] = "timeout" if isinstance(exc, TimeoutError) or (
                     type(exc).__name__ == "BotResponseTimeoutError"
@@ -450,13 +574,25 @@ class TelethonVmomoClient:
 
         # An interrupted observation may leave a reply in flight. A subsequent
         # interaction can only use explicitly associated replies during this period.
+        previous_unsettled_until = self._unsettled_until
         self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
         click_task = asyncio.create_task(click())
         observed: dict[int, Any] = {}
         last_change = None
+        # Leave the caller time to classify partial evidence before its total
+        # deadline. An individual history request cannot consume that buffer.
+        now = time.monotonic()
+        observation_deadline = deadline - min(0.25, max(0.0, (deadline - now) / 10))
         try:
-            while time.monotonic() < deadline and not _cancelled(cancel_requested):
-                recent = await self._recent(client, source.id)
+            while time.monotonic() < observation_deadline and not _cancelled(cancel_requested):
+                try:
+                    recent = await asyncio.wait_for(
+                        self._recent(client, source.id), timeout=max(0, observation_deadline - time.monotonic()),
+                    )
+                except TimeoutError:
+                    break
+                if sum(message_id > watermark for message_id in recent) >= 30:
+                    interaction["history_window_full"] = True
                 for message_id, msg in sorted(recent.items()):
                     if not self._is_incoming(msg) or (message_id <= watermark and message_id not in versions):
                         continue
@@ -472,9 +608,9 @@ class TelethonVmomoClient:
                         observed[message_id] = msg
                         last_change = time.monotonic()
                 if last_change is not None and time.monotonic() >= last_change + self._SETTLE_SECONDS:
-                    interaction["observation_complete"] = True
+                    interaction["observation_complete"] = not interaction.get("history_window_full", False)
                     break
-                await asyncio.sleep(self._POLL_SECONDS)
+                await asyncio.sleep(min(self._POLL_SECONDS, max(0, observation_deadline - time.monotonic())))
         finally:
             if not click_task.done():
                 click_task.cancel()
@@ -483,7 +619,7 @@ class TelethonVmomoClient:
         interaction["observed_message_count"] = len(observed)
         if interaction.get("observation_complete") and observed:
             # A completed response has already had a quiet window.
-            self._unsettled_until = 0.0
+            self._unsettled_until = previous_unsettled_until
         else:
             self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
         return list(observed.values())
@@ -504,16 +640,19 @@ class TelethonVmomoClient:
     def _media_description(self, msg: Any, audio: Any) -> dict[str, Any]:
         caption = getattr(msg, "message", "") or ""
         info = self._file_info(msg)
-        telegram_duration = int(audio.duration or 0)
+        telegram_duration = max(0, int(audio.duration or 0)) if audio is not None else None
         caption_duration = self._caption_duration(caption)
-        duration = telegram_duration if telegram_duration > 0 else caption_duration
-        source = "telegram_document" if telegram_duration > 0 else "bot_caption" if caption_duration else None
+        duration = telegram_duration if telegram_duration else caption_duration
+        source = "telegram_document" if telegram_duration else "bot_caption" if caption_duration else None
         size = info["size"]
         average_kbps = round(size * 8 / duration / 1000, 2) if size and duration else None
         return {
             "media_msg_id": msg.id,
             "file_info": {**info, "extension": Path(info["file_name"] or "").suffix or None},
-            "declared": {"title": audio.title, "artist": audio.performer, "album": self._album_claim(msg)},
+            "declared": {
+                "title": getattr(audio, "title", None), "artist": getattr(audio, "performer", None),
+                "album": self._album_claim(msg),
+            },
             "duration": {
                 "seconds": duration, "source": source,
                 "telegram_document_seconds": telegram_duration, "bot_caption_seconds": caption_duration,
@@ -534,10 +673,9 @@ class TelethonVmomoClient:
         eligible = []
         competitors = []
         for msg in messages:
-            audio = self._audio(msg)
-            if audio is None:
+            if not self._is_audio_document(msg):
                 continue
-            description = self._media_description(msg, audio)
+            description = self._media_description(msg, self._audio(msg))
             declared = description["declared"]
             identity = compare_track_identities(candidate, declared)
             identity_statuses = {"exact", "equivalent_display_variant", "truncated_provider_field"}
@@ -599,7 +737,7 @@ class TelethonVmomoClient:
 
         async def _request(deadline):
             _emit_progress(on_progress, "provider_connect", provider="vmomo")
-            client = await self._client()
+            client = await self._client(interaction=True)
             try:
                 if _cancelled(cancel_requested):
                     return fail("operation_cancelled", "candidate_lookup")
@@ -624,22 +762,18 @@ class TelethonVmomoClient:
                 })
                 _emit_progress(on_progress, "candidate_selected", candidate=candidate, requested_quality=vmomo_quality)
                 position, _ = self._candidate_controls(page)[index]
-                same_name = sum(
-                    identity_key(row["title"]) == identity_key(candidate["title"])
-                    and identity_key(row["artist"]) == identity_key(candidate["artist"])
-                    for row in candidates
-                ) > 1
+                same_name = bool(candidate["same_name_indexes"])
                 late_risk = time.monotonic() < self._unsettled_until
                 ordinary: dict[str, Any] = {}
                 result["interactions"] = {"candidate": ordinary}
                 messages = await self._click_and_observe(
                     client, page, position, deadline,
-                    lambda msg: self._audio(msg) is not None or bool(self._quality_buttons(msg)),
+                    lambda msg: self._is_audio_document(msg) or bool(self._quality_buttons(msg)),
                     cancel_requested, ordinary,
                 )
                 evidence, default, error = self._media_evidence(
                     messages, page, candidate, expected_album,
-                    require_direct=late_risk or (same_name and not expected_album),
+                    require_direct=late_risk or ordinary.get("callback_ack") == "failed" or (same_name and not expected_album),
                     keywords=tuple(word for word in keywords if word.strip()),
                 )
                 result["default_media_candidates"] = evidence
@@ -649,7 +783,7 @@ class TelethonVmomoClient:
                     return fail("stale_candidate", "candidate_lookup")
 
                 # A standalone menu can only be used if tied directly to the click.
-                menus = [msg for msg in messages if self._audio(msg) is None and self._quality_buttons(msg)
+                menus = [msg for msg in messages if not self._is_audio_document(msg) and self._quality_buttons(msg)
                          and (msg.id == page.id or self._reply_to(msg) == page.id)]
                 menu = default if default and self._quality_buttons(default) else (
                     menus[0] if len(menus) == 1 and (default or not evidence) else None
@@ -675,23 +809,27 @@ class TelethonVmomoClient:
                     if len(targets) != 1:
                         return fail("quality_selection_unavailable", "quality_selection")
                     target = targets[0]
-                    quality["clicked_label"] = target["label"]
                     explicit: dict[str, Any] = {}
                     result["interactions"]["quality"] = explicit
                     _emit_progress(on_progress, "quality_selection", requested_quality=vmomo_quality)
                     source_document = getattr(getattr(menu, "document", None), "id", None)
                     quality_messages = await self._click_and_observe(
                         client, menu, target["position"], deadline,
-                        lambda msg: self._audio(msg) is not None and (
+                        lambda msg: self._is_audio_document(msg) and (
                             msg.id != menu.id or msg.document.id != source_document
                         ),
                         cancel_requested, explicit,
                     )
                     quality["quality_button_clicked"] = explicit.get("click_attempted", False)
+                    if quality["quality_button_clicked"]:
+                        quality["clicked_label"] = target["label"]
                     evidence, selected, error = self._media_evidence(
                         quality_messages, menu, candidate,
                         expected_album or (self._album_claim(default) if default else ""),
-                        require_direct=late_risk or not default or not (expected_album or self._album_claim(default)),
+                        require_direct=(
+                            late_risk or explicit.get("callback_ack") == "failed" or not default
+                            or not (expected_album or self._album_claim(default))
+                        ),
                         keywords=tuple(word for word in keywords if word.strip()),
                     )
                     result["quality_media_candidates"] = evidence

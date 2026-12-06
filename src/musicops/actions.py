@@ -237,9 +237,21 @@ class NavidromeVerifyInput(ActionInput):
         return self
 
 
+class DownloadPageInput(ActionInput):
+    search_operation_id: str = Field(min_length=1, max_length=200, description="Succeeded search operation for the current page.")
+    direction: Literal["previous", "next"]
+
+
 class DownloadSearchInput(ActionInput):
-    query: str = Field(min_length=1, max_length=500)
+    query: str | None = Field(default=None, min_length=1, max_length=500, description="Start a new Vmomo search on the first page.")
+    page: DownloadPageInput | None = Field(default=None, description="Explicitly turn one page from a succeeded search operation.")
     timeout: int = Field(default=90, ge=5, le=300)
+
+    @model_validator(mode="after")
+    def validate_search_path(self) -> "DownloadSearchInput":
+        if (self.query is None) == (self.page is None):
+            raise ValueError("download_search_requires_query_or_page")
+        return self
 
 
 class DownloadInspectInput(ActionInput):
@@ -266,6 +278,10 @@ class DownloadFetchInput(ActionInput):
         description="Identifies the succeeded download.search operation. Required for normalized_staged, recommended for audio_only.",
     )
     candidate_index: int = Field(ge=1, le=100)
+    candidate_ref: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        description="Optional opaque candidate_ref from the specified search operation. Recommended for both profiles.",
+    )
     vmomo_quality: VmomoQuality
     operation_profile: DownloadProfile = Field(
         default="normalized_staged",
@@ -291,6 +307,8 @@ class DownloadFetchInput(ActionInput):
 
     @model_validator(mode="after")
     def validate_download_binding(self) -> "DownloadFetchInput":
+        if self.candidate_ref and not self.search_operation_id:
+            raise ValueError("candidate_ref_requires_search_operation")
         if self.operation_profile == "normalized_staged":
             if self.search_msg_id is not None:
                 raise ValueError("normalized_download_uses_search_operation")
@@ -804,10 +822,23 @@ def _navidrome_refresh(context: ActionContext, _operation: OperationRecord, _mod
     return ActionResult(_require_ok(context.navidrome_client.start_scan(), "navidrome_refresh_failed", retryable=True))
 
 
-def _download_search(context: ActionContext, _operation: OperationRecord, model: DownloadSearchInput) -> ActionResult:
-    payload = _require_ok(context.vmomo_client.search(model.query, timeout=model.timeout), "download_search_failed", retryable=True)
+def _download_search(context: ActionContext, operation: OperationRecord, model: DownloadSearchInput) -> ActionResult:
+    if model.page is None:
+        assert model.query is not None
+        payload = context.vmomo_client.search(model.query, timeout=model.timeout)
+    else:
+        search = _download_search_operation(context, model.page.search_operation_id)
+        page = (search.result or {}).get("page")
+        if not page:
+            raise ActionFailure("provider_page_binding_required", suggested_action="Run a fresh download.search.")
+        payload = context.vmomo_client.turn_page(
+            page, model.page.direction, timeout=model.timeout,
+            cancel_requested=lambda: context.store.is_cancel_requested(operation.id),
+        )
     payload.pop("messages", None)
     payload["provider"] = "vmomo"
+    if payload.get("success") is False or payload.get("ok") is False:
+        raise _download_observation_failure(payload)
     return ActionResult(payload)
 
 
@@ -822,9 +853,7 @@ def _download_candidate_sha256(candidate: dict[str, Any]) -> str:
     return hashlib.sha256(_canonical_json(_download_candidate_snapshot(candidate)).encode("utf-8")).hexdigest()
 
 
-def _download_search_candidate(
-    context: ActionContext, operation_id: str, index: int | None = None, *, candidate_ref: str | None = None,
-) -> dict[str, Any]:
+def _download_search_operation(context: ActionContext, operation_id: str) -> OperationRecord:
     search = context.store.get_operation(operation_id)
     if search is None:
         raise ActionFailure("download_search_operation_not_found")
@@ -832,6 +861,14 @@ def _download_search_candidate(
         raise ActionFailure("download_search_operation_action_mismatch")
     if search.status != "succeeded" or not search.result:
         raise ActionFailure("download_search_operation_not_succeeded", detail={"status": search.status})
+    return search
+
+
+def _download_search_candidate(
+    context: ActionContext, operation_id: str, index: int | None = None, *, candidate_ref: str | None = None,
+) -> dict[str, Any]:
+    search = _download_search_operation(context, operation_id)
+    assert search.result is not None
     candidates = [
         dict(candidate)
         for candidate in list(search.result.get("candidates") or [])
@@ -851,7 +888,9 @@ def _download_search_candidate(
 
 def _audio_only_candidate(context: ActionContext, model: DownloadFetchInput) -> dict[str, Any] | None:
     if model.search_operation_id:
-        candidate = _download_search_candidate(context, model.search_operation_id, model.candidate_index)
+        candidate = _download_search_candidate(
+            context, model.search_operation_id, model.candidate_index, candidate_ref=model.candidate_ref,
+        )
         if candidate["msg_id"] != model.search_msg_id:
             raise ActionFailure("download_search_message_mismatch")
         return candidate
@@ -874,7 +913,9 @@ def _download_binding_for_fetch(context: ActionContext, model: DownloadFetchInpu
     if model.operation_profile == "audio_only":
         return None
 
-    candidate = _download_search_candidate(context, model.search_operation_id, model.candidate_index)
+    candidate = _download_search_candidate(
+        context, model.search_operation_id, model.candidate_index, candidate_ref=model.candidate_ref,
+    )
     metadata = context.store.get_operation(model.metadata_operation_id)
     if metadata is None:
         raise ActionFailure("metadata_operation_not_found")
@@ -919,7 +960,7 @@ def _download_binding_for_fetch(context: ActionContext, model: DownloadFetchInpu
 def _download_observation_failure(result: dict[str, Any]) -> ActionFailure:
     code = str(result.get("error") or "download_candidate_failed")
     interacted = any(step.get("click_attempted") for step in result.get("interactions", {}).values())
-    stale = code in {"candidate_binding_required", "stale_candidate", "stale_provider_control"}
+    stale = code in {"candidate_binding_required", "stale_candidate", "stale_provider_control", "stale_provider_page"}
     return ActionFailure(
         code,
         detail=result,
@@ -948,6 +989,8 @@ def _download_inspect(context: ActionContext, operation: OperationRecord, model:
     result = {
         **observed,
         "provider": "vmomo",
+        "search_operation_id": model.search_operation_id,
+        "candidate": candidate,
         "audio_transferred": False,
         "audio_availability": "observed" if observed.get("success") is True else "unknown",
     }
@@ -1599,7 +1642,10 @@ def build_registry() -> dict[str, Action]:
         Action("navidrome.search", NavidromeSearchInput, _navidrome_search, availability=_navidrome_available),
         Action("navidrome.verify", NavidromeVerifyInput, _navidrome_verify, availability=_navidrome_available),
         Action("navidrome.refresh", NoInput, _navidrome_refresh, risk="service_refresh", availability=_navidrome_available),
-        Action("download.search", DownloadSearchInput, _download_search, risk="external_service", availability=_vmomo_available),
+        Action(
+            "download.search", DownloadSearchInput, _download_search, risk="external_service",
+            availability=_vmomo_available, lease_recovery_safe=False, max_attempts=1,
+        ),
         Action(
             "download.inspect", DownloadInspectInput, _download_inspect,
             risk="external_service", confirmation_policy="explicit_intent_sufficient",
@@ -1735,10 +1781,22 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "returns": ["manifest, manifest_sha256, tracks, provider identifiers, and optional cover"],
     },
     "download.search": {
-        "summary": "Search the configured download provider for audio candidates after local preflight.",
-        "preconditions": ["Proceed only when local search is complete and no qualifying local track was accepted."],
-        "dependencies": ["Pass its operation ID and candidate index to download.fetch."],
-        "returns": ["candidate list, candidate identities, search_msg_id, and operation evidence"],
+        "summary": "Search Vmomo, the sole audio acquisition provider, or explicitly turn one page.",
+        "preconditions": [
+            "For ordinary acquisition, check the local library first when the track identity is known.",
+            "Set query for a fresh first page or page for one explicit previous/next step.",
+        ],
+        "side_effects": ["Sends a Telegram search or clicks one paging control, which may invalidate prior page bindings."],
+        "dependencies": [
+            "Use the page's operation ID and candidate_ref with download.inspect or download.fetch.",
+            "For pagination use page.search_operation_id and direction when the requested control is available.",
+        ],
+        "returns": [
+            "page version and previous/next availability, candidate_ref, display/version text and same_name_indexes",
+            "song_id is a callback fingerprint scoped to a search result.",
+            "A provider failure leaves resource availability unknown.",
+        ],
+        "example": {"input": {"query": "Example Artist Example Song"}, "request_id": "example-vmomo-search"},
     },
     "download.inspect": {
         "summary": "Observe one bound Vmomo candidate and optionally one displayed quality label without transferring audio.",
@@ -1754,10 +1812,20 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "Structured failure detail preserves observed media and leaves availability unknown when attribution fails.",
         ],
         "side_effects": ["Clicks the Vmomo candidate and optionally one quality control. The Bot may send media messages."],
+        "example": {
+            "input": {"search_operation_id": "example-search-operation", "candidate_ref": "0" * 64},
+            "request_id": "example-vmomo-inspect",
+            "note": "Replace both references with values from the same succeeded search operation.",
+        },
     },
     "download.fetch": {
         "summary": "Transfer one selected provider candidate into MusicOps temporary storage.",
-        "preconditions": ["Require a succeeded download.search and the selected canonical metadata binding."],
+        "preconditions": [
+            "Use a bound Vmomo search result; normalized_staged also requires the selected canonical metadata binding.",
+            "A pre-upgrade search result without a page version requires a fresh search.",
+            "Use download.inspect for observations without transferring the file.",
+        ],
+        "side_effects": ["Clicks Vmomo controls and transfers attributable audio into MusicOps temporary storage."],
         "dependencies": [
             "download.search.operation_id",
             "metadata.fetch.result.manifest_sha256",

@@ -36,7 +36,7 @@ resolved inside MusicOps on Yggdrasil.
 |---|---|
 | Library read | `library.search`, `library.read`, `library.album_diagnose`, `library.album_metadata_audit` |
 | Library mutation | `library.import`, `library.add`, `library.update_metadata`, `library.update_lyrics`, `library.update_cover`, `library.move`, `library.delete` |
-| Download | `download.search`, `download.fetch` |
+| Download | `download.search`, `download.inspect`, `download.fetch` |
 | Canonical metadata | `metadata.search`, `metadata.fetch` |
 | Lyrics/language | `lyrics.search`, `lyrics.fetch`, `lyrics.resolve_masks` |
 | Audio | `audio.transcribe` |
@@ -72,6 +72,34 @@ and returns `audio.evidence_source: "live_file"`, `bitrate_bps`,
 `sample_rate_hz`, `bit_depth`, and `bitrate_mode` when the file exists.
 Unknown properties are null. An absent path returns `exists: false`.
 
+## Vmomo candidate evidence
+
+Vmomo is the sole audio acquisition provider. Public release information
+can support identity comparisons. A provider failure leaves availability
+unknown.
+
+Start with `download.search` and a `query`. The result includes the current
+page version, candidate references and paging availability. To navigate one
+page, use `download.search` with `page.search_operation_id` and
+`page.direction`. Use the resulting operation and candidate reference.
+An in-place edit can invalidate the old page or candidate binding.
+
+Use `download.inspect` with `search_operation_id` and `candidate_ref` for
+a comparison that requires no audio transfer. The first click may cause
+Vmomo to send an audio document. An explicit quality request can trigger
+one additional click on an observed control. Inspection records description
+and attribution evidence, including candidates from an ambiguous batch.
+Declared duration and file size can yield an estimated average data rate.
+Actual encoding, sample rate and bit depth require file verification.
+
+`download.fetch` uses the same binding and media attribution before
+transferring the file. Old first-page `audio_only` inputs can recover a
+matching versioned result from recent search operations. Use the explicit
+search operation and candidate reference for later pages. Searches saved
+before this release need a fresh search. A timeout after a click can leave a
+response in flight. Read the operation evidence before submitting another
+interaction.
+
 ## Normalized Import
 
 The normal import path is:
@@ -100,14 +128,13 @@ produce `replacement_decision_required`; MusicOps never overwrites or adds a
 numeric suffix. Staged artifacts expire after 30 days and downloaded temporary
 audio after seven days. `library.add` is an explicit audio-only legacy path.
 
-Candidate title/artist/album comparisons are advisory. `download.fetch` and
-`library.import.prepare` return `identity_match` and `warnings` when the text
-differs or is ambiguous; they do not reject a selected candidate on that basis.
-The agent evaluates those differences using the user's selection and available
-evidence. The comparison and warning persist through download storage, staged
-audit metadata, and the import review page. No override flag or separate warning
-approval is required. Candidate snapshot binding, manifest/file hashes, target
-collision checks, and the configured execution policy remain hard checks.
+The selected search candidate's comparison with canonical metadata remains
+advisory and is recorded through import review. To transfer the file, MusicOps
+also verifies media attribution against that candidate. When an expected album
+is available, the media needs a compatible Vmomo album claim. An explicit
+`expected_album` can capture the provider's display identity when it differs
+from the canonical album. Candidate binding, manifest and file hashes, target
+collision checks, and the configured execution policy remain mandatory.
 
 ## Lyrics And Metadata
 

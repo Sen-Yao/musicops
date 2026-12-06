@@ -529,8 +529,15 @@ def create_app(
                     "errors": exc.errors(include_context=False, include_input=False),
                 },
             )
-        # Keep previously stored library.search inputs identical for request_id retries.
-        normalized_input = validated.model_dump(mode="json", exclude_none=action.name == "library.search")
+        # Keep previously stored inputs identical for request_id retries.
+        normalized_input = validated.model_dump(
+            mode="json", exclude_none=action.name in {"library.search", "download.search"},
+        )
+        if action.name == "download.fetch":
+            if normalized_input["candidate_ref"] is None:
+                del normalized_input["candidate_ref"]
+            if not normalized_input["expected_album"]:
+                del normalized_input["expected_album"]
         availability, reason = action.availability(context)
         if availability == "unavailable":
             return JSONResponse(status_code=503, content={"ok": False, "detail": "action_unavailable", "reason": reason})
