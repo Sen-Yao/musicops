@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import mimetypes
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
+
+
+from musicops.identity import compare_track_identities, identity_key
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -29,6 +34,9 @@ class VmomoClient(Protocol):
         timeout: int = 120,
         on_progress: ProgressCallback | None = None,
         cancel_requested: CancelCheck | None = None,
+        *,
+        expected_candidate: dict[str, Any] | None = None,
+        expected_album: str = "",
     ) -> dict[str, Any]: ...
     def stage_download(
         self,
@@ -39,6 +47,8 @@ class VmomoClient(Protocol):
         deadline_monotonic: float | None = None,
         on_progress: ProgressCallback | None = None,
         cancel_requested: CancelCheck | None = None,
+        *,
+        expected_media_version: str | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -140,6 +150,12 @@ class TelethonVmomoClient:
     api_hash: str
     bot: str = "VmomoVBot"
     proxy: tuple[Any, ...] | None = None
+    _lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _unsettled_until: float = field(default=0.0, init=False, repr=False, compare=False)
+
+    _POLL_SECONDS = 0.5
+    _SETTLE_SECONDS = 4.0
+    _LATE_RESPONSE_SECONDS = 30.0
 
     @classmethod
     def from_env(cls, data_dir: str | Path, session_name: str = "senyao_userbot") -> "TelethonVmomoClient":
@@ -201,7 +217,8 @@ class TelethonVmomoClient:
         return "available", ""
 
     def _run(self, coro):
-        return asyncio.run(coro)
+        with self._lock:
+            return asyncio.run(coro)
 
     async def _client(self):
         from telethon import TelegramClient  # type: ignore
@@ -213,53 +230,109 @@ class TelethonVmomoClient:
             raise RuntimeError("telegram_session_not_authorized")
         return client
 
-    def _message_to_dict(self, msg: Any) -> dict[str, Any]:
-        text = getattr(msg, "message", "") or ""
-        data: dict[str, Any] = {
-            "id": getattr(msg, "id", None),
-            "text": text,
-            "date": str(getattr(msg, "date", "")),
-        }
-        candidates = self._parse_candidates(msg)
-        if candidates:
-            data["type"] = "search_results"
-            data["candidates"] = candidates
-        elif getattr(msg, "media", None):
-            data["type"] = "media_file"
-            data["file_info"] = self._file_info(msg)
-        else:
-            data["type"] = "message"
-        return data
+    @staticmethod
+    def _fingerprint(value: Any) -> str:
+        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @staticmethod
+    def _callback(button: Any) -> bytes:
+        data = getattr(button, "data", None)
+        native = getattr(button, "button", button)
+        if isinstance(data, bytes) and not getattr(native, "requires_password", False):
+            return data
+        return b""
+
+    @classmethod
+    def _buttons(cls, msg: Any):
+        for row_index, row in enumerate(getattr(msg, "buttons", None) or []):
+            for column, button in enumerate(row):
+                yield (row_index, column), button
+
+    @staticmethod
+    def _reply_to(msg: Any) -> int | None:
+        return getattr(msg, "reply_to_msg_id", None)
+
+    @staticmethod
+    def _is_incoming(msg: Any) -> bool:
+        return bool(msg and not getattr(msg, "out", False))
+
+    @staticmethod
+    def _audio(msg: Any) -> Any:
+        document = getattr(msg, "document", None)
+        return next(
+            (
+                attr for attr in getattr(document, "attributes", [])
+                if type(attr).__name__ == "DocumentAttributeAudio" and not getattr(attr, "voice", False)
+            ),
+            None,
+        )
+
+    def _version(self, msg: Any) -> str:
+        document = getattr(msg, "document", None)
+        audio = self._audio(msg)
+        return self._fingerprint({
+            "bot": self.bot.lstrip("@").casefold(),
+            "sender": getattr(msg, "sender_id", None),
+            "id": msg.id,
+            "date": getattr(msg, "date", None),
+            "edit_date": getattr(msg, "edit_date", None),
+            "reply_to": self._reply_to(msg),
+            "text": getattr(msg, "message", None),
+            "entities": [
+                entity.to_dict() for entity in getattr(msg, "entities", None) or []
+            ],
+            "buttons": [
+                (position, type(getattr(button, "button", button)).__name__,
+                 getattr(button, "text", ""), self._callback(button).hex(),
+                 getattr(button, "url", None))
+                for position, button in self._buttons(msg)
+            ],
+            "document": getattr(document, "id", None),
+            "file": self._file_info(msg),
+            "audio": (
+                (audio.title, audio.performer, audio.duration)
+                if audio is not None else None
+            ),
+        })
+
+    def _candidate_controls(self, msg: Any) -> dict[int, tuple[tuple[int, int], Any]]:
+        controls: dict[int, list[tuple[tuple[int, int], Any]]] = {}
+        for position, button in self._buttons(msg):
+            ordinal = re.match(r"^\s*(\d+)(?=\s|$|[.、)])", getattr(button, "text", ""))
+            if ordinal and self._callback(button):
+                controls.setdefault(int(ordinal[1]), []).append((position, button))
+        return {index: matches[0] for index, matches in controls.items() if len(matches) == 1}
 
     def _parse_candidates(self, msg: Any) -> list[dict[str, Any]]:
         text = getattr(msg, "message", "") or ""
+        controls = self._candidate_controls(msg)
+        page_version = self._version(msg)
         rows: list[dict[str, Any]] = []
-        buttons = getattr(msg, "buttons", None) or []
-        button_flat = [button for row in buttons for button in row]
         for line in text.splitlines():
             normalized_line = re.sub(r"^\s*🔟", "10)", line)
-            m = re.match(r"\s*(\d+)(?:\ufe0f?\u20e3|[\).、])\s*(.+)", normalized_line)
-            if not m:
+            match = re.match(r"\s*(\d+)(?:\ufe0f?\u20e3|[\).、])\s*(.+)", normalized_line)
+            if not match:
                 continue
-            idx = int(m.group(1))
-            body = m.group(2).strip()
-            title, artist = body, ""
-            if " - " in body:
-                title, artist = body.split(" - ", 1)
-            elif " — " in body:
-                title, artist = body.split(" — ", 1)
-            song_id = ""
-            if idx - 1 < len(button_flat):
-                data = getattr(button_flat[idx - 1], "data", b"") or b""
-                song_id = hashlib.sha1(data).hexdigest()[:16] if data else ""
+            index = int(match[1])
+            body = match[2].strip()
+            parts = re.split(r" - | — ", body, maxsplit=1)
+            if len(parts) != 2 or index not in controls:
+                continue
+            position, button = controls[index]
+            callback = self._callback(button)
             rows.append({
-                "index": idx,
-                "title": title.strip(),
-                "artist": artist.strip(),
-                "song_id": song_id,
-                "msg_id": getattr(msg, "id", None),
+                "index": index,
+                "title": parts[0].strip(),
+                "artist": parts[1].strip(),
+                "song_id": hashlib.sha1(callback).hexdigest()[:16],
+                "msg_id": msg.id,
+                "page_version": page_version,
+                "candidate_ref": self._fingerprint([page_version, index, position, callback.hex()]),
             })
-        return rows
+        # A repeated ordinal in the text cannot reliably name one candidate.
+        indices = [row["index"] for row in rows]
+        return [row for row in rows if indices.count(row["index"]) == 1]
 
     def _file_info(self, msg: Any) -> dict[str, Any]:
         file_obj = getattr(msg, "file", None)
@@ -271,26 +344,21 @@ class TelethonVmomoClient:
 
     @staticmethod
     def _quality_tier(label: str) -> str | None:
-        value = " ".join(str(label or "").strip().split())
-        upper = value.upper()
-        for tier in ("SQ", "HQ"):
-            if re.search(rf"(^|[^A-Z0-9]){tier}([^A-Z0-9]|$)", upper):
+        upper = " ".join(label.strip().upper().split())
+        for pattern, tier in ((r"HI[-\s]RES", "Hi-Res"), ("SQ", "SQ"), ("HQ", "HQ")):
+            if re.search(rf"(^|[^A-Z0-9]){pattern}([^A-Z0-9]|$)", upper):
                 return tier
-        normalized = re.sub(r"\s+", "", upper)
-        if any(alias in normalized for alias in ("DEFAULT", "STANDARD", "默认", "标准", "普通")):
-            return "default"
         return None
 
     @classmethod
     def _quality_buttons(cls, msg: Any) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for button_row in getattr(msg, "buttons", None) or []:
-            for button in button_row:
-                label = str(getattr(button, "text", "") or "").strip()
-                tier = cls._quality_tier(label)
-                if tier:
-                    rows.append({"tier": tier, "label": label, "button": button})
-        return rows
+        controls = []
+        for position, button in cls._buttons(msg):
+            label = getattr(button, "text", "")
+            tier = cls._quality_tier(label)
+            if tier and cls._callback(button):
+                controls.append({"tier": tier, "label": label, "position": position, "button": button})
+        return controls
 
     @staticmethod
     def _provider_labels(candidate: dict[str, Any]) -> list[str]:
@@ -300,38 +368,180 @@ class TelethonVmomoClient:
             labels.append("Explicit")
         return labels
 
+    async def _recent(self, client: Any, source_id: int | None = None) -> dict[int, Any]:
+        recent = {msg.id: msg async for msg in client.iter_messages(self.bot, limit=30)}
+        if source_id is not None and source_id not in recent:
+            source = await client.get_messages(self.bot, ids=source_id)
+            if source:
+                recent[source_id] = source
+        return recent
+
+    @staticmethod
+    def _page_header(msg: Any) -> tuple[str, int] | None:
+        match = re.search(
+            r"^\s*🎗?\[\s*(.*?)\s*\]\s*Page\s*:\s*(\d+)\s*$",
+            getattr(msg, "message", "") or "",
+            flags=re.MULTILINE | re.IGNORECASE,
+        )
+        return (match[1], int(match[2])) if match else None
+
     def search(self, query: str, timeout: int = 90) -> dict[str, Any]:
         async def _search():
             client = await self._client()
             try:
                 sent = await client.send_message(self.bot, query)
-                deadline = time.time() + timeout
-                messages = []
-                seen_message_ids: set[int] = set()
-                while time.time() < deadline:
-                    async for msg in client.iter_messages(self.bot, limit=10, min_id=sent.id):
-                        data = self._message_to_dict(msg)
-                        message_id = data.get("id")
-                        if isinstance(message_id, int) and message_id in seen_message_ids:
+                while True:
+                    async for msg in client.iter_messages(self.bot, limit=20, min_id=sent.id):
+                        if not self._is_incoming(msg):
                             continue
-                        if isinstance(message_id, int):
-                            seen_message_ids.add(message_id)
-                        messages.append(data)
-                        if data.get("type") == "search_results":
-                            candidates = data.get("candidates") or []
+                        reply = self._reply_to(msg)
+                        header = self._page_header(msg)
+                        if reply != sent.id and (
+                            reply is not None or not header
+                            or identity_key(header[0]) != identity_key(query) or header[1] != 1
+                        ):
+                            continue
+                        candidates = self._parse_candidates(msg)
+                        if candidates:
                             return {
-                                "success": True,
-                                "query": query,
-                                "sent_msg_id": sent.id,
-                                "messages": messages,
+                                "success": True, "query": query, "sent_msg_id": sent.id,
                                 "candidates": candidates,
                             }
-                    await asyncio.sleep(2)
-                return {"success": False, "query": query, "sent_msg_id": sent.id, "messages": messages[-10:], "candidates": [], "error": "search_timeout"}
+                    await asyncio.sleep(self._POLL_SECONDS)
             finally:
                 await client.disconnect()
 
-        return self._run(_search())
+        async def _bounded_search():
+            try:
+                return await asyncio.wait_for(_search(), timeout=timeout)
+            except Exception as exc:
+                error = _safe_provider_error(exc)
+                return {"success": False, "query": query, "candidates": [], **error}
+
+        return self._run(_bounded_search())
+
+    async def _click_and_observe(
+        self, client, source, position, deadline, interested, cancel_requested, interaction,
+    ) -> list[Any]:
+        """Capture one click's new messages and edits, independently of its ACK."""
+        source_version = self._version(source)
+        baseline = await self._recent(client, source.id)
+        current = await client.get_messages(self.bot, ids=source.id)
+        if not self._is_incoming(current) or self._version(current) != source_version:
+            interaction["error"] = "stale_provider_control"
+            return []
+        button = dict(self._buttons(current))[position]
+        versions = {message_id: self._version(msg) for message_id, msg in baseline.items()}
+        versions[source.id] = source_version
+        watermark = max(versions)
+        if _cancelled(cancel_requested) or time.monotonic() >= deadline:
+            return []
+        interaction.update({"source_msg_id": source.id, "callback_ack": "pending", "click_attempted": True})
+
+        async def click():
+            try:
+                answer = await button.click()
+                interaction["callback_ack"] = "received" if answer is not None else "unavailable"
+            except Exception as exc:
+                interaction["callback_ack"] = "timeout" if isinstance(exc, TimeoutError) or (
+                    type(exc).__name__ == "BotResponseTimeoutError"
+                ) else "failed"
+                interaction["callback_error_type"] = type(exc).__name__
+
+        # An interrupted observation may leave a reply in flight. A subsequent
+        # interaction can only use explicitly associated replies during this period.
+        self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
+        click_task = asyncio.create_task(click())
+        observed: dict[int, Any] = {}
+        last_change = None
+        try:
+            while time.monotonic() < deadline and not _cancelled(cancel_requested):
+                recent = await self._recent(client, source.id)
+                for message_id, msg in sorted(recent.items()):
+                    if not self._is_incoming(msg) or (message_id <= watermark and message_id not in versions):
+                        continue
+                    version = self._version(msg)
+                    if versions.get(message_id) == version:
+                        continue
+                    versions[message_id] = version
+                    # Other old messages edited by the bot are not attributable.
+                    if message_id <= watermark and message_id != source.id:
+                        continue
+                    observed.pop(message_id, None)
+                    if interested(msg):
+                        observed[message_id] = msg
+                        last_change = time.monotonic()
+                if last_change is not None and time.monotonic() >= last_change + self._SETTLE_SECONDS:
+                    interaction["observation_complete"] = True
+                    break
+                await asyncio.sleep(self._POLL_SECONDS)
+        finally:
+            if not click_task.done():
+                click_task.cancel()
+                await asyncio.gather(click_task, return_exceptions=True)
+                interaction["callback_ack"] = "unobserved"
+        interaction["observed_message_count"] = len(observed)
+        if interaction.get("observation_complete") and observed:
+            # A completed response has already had a quiet window.
+            self._unsettled_until = 0.0
+        else:
+            self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
+        return list(observed.values())
+
+    @staticmethod
+    def _album_claim(msg: Any) -> str:
+        match = re.search(r"^Album:[ \t]*([^\r\n]+)", getattr(msg, "message", "") or "", re.MULTILINE)
+        return match[1].strip() if match else ""
+
+    def _media_evidence(
+        self, messages, source, candidate, expected_album, require_direct=False, keywords=(),
+    ) -> tuple[list[dict[str, Any]], Any | None, str]:
+        evidence = []
+        eligible = []
+        competitors = []
+        for msg in messages:
+            audio = self._audio(msg)
+            if audio is None:
+                continue
+            info = self._file_info(msg)
+            declared = {"title": audio.title, "artist": audio.performer, "album": self._album_claim(msg)}
+            identity = compare_track_identities(candidate, declared)
+            identity_statuses = {"exact", "equivalent_display_variant", "truncated_provider_field"}
+            fields = identity["fields"]
+            identity_matches = all(fields[key]["status"] in identity_statuses for key in ("title", "artist"))
+            identity_conflicts = any(fields[key]["status"] == "mismatch" for key in ("title", "artist"))
+            album_match = bool(declared["album"] and identity_key(expected_album) == identity_key(declared["album"]))
+            reply = self._reply_to(msg)
+            direct = msg.id == source.id or reply == source.id
+            association = "source_edit" if msg.id == source.id else "reply_to_source" if direct else (
+                "unrelated_reply" if reply is not None else "new_unthreaded_message"
+            )
+            haystack = identity_key(" ".join(str(value or "") for value in (*declared.values(), info["file_name"])))
+            keyword_match = not keywords or any(identity_key(word) in haystack for word in keywords)
+            evidence.append({
+                "media_msg_id": msg.id,
+                "file_info": info,
+                "declared": declared,
+                "association": association,
+                "identity_matches": identity_matches,
+                "album_matches": album_match if expected_album else None,
+            })
+            if association == "unrelated_reply" or identity_conflicts:
+                continue
+            competitors.append(msg)
+            if identity_matches and keyword_match and (not expected_album or album_match) and (not require_direct or direct):
+                eligible.append((msg, direct))
+        direct_matches = [msg for msg, direct in eligible if direct]
+        direct_competitors = [
+            msg for msg in competitors if msg.id == source.id or self._reply_to(msg) == source.id
+        ]
+        if len(direct_matches) == len(direct_competitors) == 1:
+            return evidence, direct_matches[0], ""
+        if len(eligible) == len(competitors) == 1:
+            return evidence, eligible[0][0], ""
+        if competitors:
+            return evidence, None, "ambiguous_media"
+        return evidence, None, "media_identity_mismatch" if evidence else "media_timeout"
 
     def request_media(
         self,
@@ -342,231 +552,145 @@ class TelethonVmomoClient:
         timeout: int = 120,
         on_progress: ProgressCallback | None = None,
         cancel_requested: CancelCheck | None = None,
+        *,
+        expected_candidate: dict[str, Any] | None = None,
+        expected_album: str = "",
     ) -> dict[str, Any]:
-        candidate_evidence: dict[str, Any] = {
-            "requested_quality": vmomo_quality,
-            "search_msg_id": search_msg_id,
-            "candidate_index": index,
+        result: dict[str, Any] = {
+            "provider": "vmomo", "requested_quality": vmomo_quality,
+            "search_msg_id": search_msg_id, "candidate_index": index,
         }
 
-        async def _request():
+        def fail(error: str, stage: str) -> dict[str, Any]:
+            return {**result, "success": False, "error": error, "failure_stage": stage}
+
+        async def _request(deadline):
             _emit_progress(on_progress, "provider_connect", provider="vmomo")
             client = await self._client()
             try:
                 if _cancelled(cancel_requested):
-                    return {"success": False, "error": "operation_cancelled", "failure_stage": "provider_connect"}
-                msg = await client.get_messages(self.bot, ids=search_msg_id)
-                if not msg:
-                    return {
-                        "success": False,
-                        "error": "search_message_not_found",
-                        "failure_stage": "candidate_lookup",
-                        "search_msg_id": search_msg_id,
-                    }
-                buttons = getattr(msg, "buttons", None) or []
-                flat = [button for row in buttons for button in row]
-                if index < 1 or index > len(flat):
-                    return {
-                        "success": False,
-                        "error": "candidate_button_not_found",
-                        "failure_stage": "candidate_lookup",
-                        "candidate_index": index,
-                        "button_count": len(flat),
-                    }
-                candidates = self._parse_candidates(msg)
-                candidate = next((row for row in candidates if row.get("index") == index), {})
-                if not candidate:
-                    return {
-                        "success": False,
-                        "error": "candidate_identity_unavailable",
-                        "failure_stage": "candidate_lookup",
-                        "search_msg_id": search_msg_id,
-                        "candidate_index": index,
-                    }
-                provider_labels = self._provider_labels(candidate)
-                candidate_evidence.update(
-                    {
-                        "candidate": candidate,
-                        "candidate_identity": {
-                            "search_msg_id": search_msg_id,
-                            "candidate_index": index,
-                            "snapshot": candidate,
-                        },
-                        "provider_labels": provider_labels,
-                    }
+                    return fail("operation_cancelled", "candidate_lookup")
+                page = await client.get_messages(self.bot, ids=search_msg_id)
+                if not self._is_incoming(page):
+                    return fail("stale_candidate", "candidate_lookup")
+                candidates = self._parse_candidates(page)
+                candidate = next((row for row in candidates if row["index"] == index), None)
+                if not candidate or not expected_candidate:
+                    return fail("stale_candidate", "candidate_lookup")
+                if any(candidate[key] != expected_candidate.get(key) for key in (
+                    "candidate_ref", "page_version", "index", "msg_id",
+                )):
+                    return fail("stale_candidate", "candidate_lookup")
+
+                result.update({
+                    "candidate": candidate,
+                    "candidate_identity": {
+                        "search_msg_id": search_msg_id, "candidate_index": index, "snapshot": candidate,
+                    },
+                    "provider_labels": self._provider_labels(candidate),
+                })
+                _emit_progress(on_progress, "candidate_selected", candidate=candidate, requested_quality=vmomo_quality)
+                position, _ = self._candidate_controls(page)[index]
+                same_name = sum(
+                    identity_key(row["title"]) == identity_key(candidate["title"])
+                    and identity_key(row["artist"]) == identity_key(candidate["artist"])
+                    for row in candidates
+                ) > 1
+                late_risk = time.monotonic() < self._unsettled_until
+                ordinary: dict[str, Any] = {}
+                result["interactions"] = {"candidate": ordinary}
+                messages = await self._click_and_observe(
+                    client, page, position, deadline,
+                    lambda msg: self._audio(msg) is not None or bool(self._quality_buttons(msg)),
+                    cancel_requested, ordinary,
                 )
-                _emit_progress(
-                    on_progress,
-                    "candidate_selected",
-                    search_msg_id=search_msg_id,
-                    candidate_index=index,
-                    candidate=candidate,
-                    provider_labels=provider_labels,
-                    requested_quality=vmomo_quality,
+                evidence, default, error = self._media_evidence(
+                    messages, page, candidate, expected_album,
+                    require_direct=late_risk or (same_name and not expected_album),
+                    keywords=tuple(word for word in keywords if word.strip()),
                 )
-                latest = None
-                async for recent in client.iter_messages(self.bot, limit=1):
-                    latest = getattr(recent, "id", None)
+                result["default_media_candidates"] = evidence
                 if _cancelled(cancel_requested):
-                    return {
-                        "success": False,
-                        "error": "operation_cancelled",
-                        "failure_stage": "candidate_selection",
-                        **candidate_evidence,
-                    }
-                await flat[index - 1].click()
-                watermark = int(latest or search_msg_id)
-                deadline = time.monotonic() + timeout
-                seen_message_ids: set[int] = set()
-                lowered = [k.lower() for k in keywords if k]
-                selected_quality: str | None = None
-                available_qualities: list[str] = []
-                observed_button_labels: list[str] = []
-                quality_button_clicked = False
-                quality_menu_msg_id: int | None = None
-                identity_mismatch: dict[str, Any] | None = None
-                _emit_progress(on_progress, "quality_selection", requested_quality=vmomo_quality)
-                while time.monotonic() < deadline:
+                    return fail("operation_cancelled", "media_wait")
+                if ordinary.get("error"):
+                    return fail("stale_candidate", "candidate_lookup")
+
+                # A standalone menu can only be used if tied directly to the click.
+                menus = [msg for msg in messages if self._audio(msg) is None and self._quality_buttons(msg)
+                         and (msg.id == page.id or self._reply_to(msg) == page.id)]
+                menu = default if default and self._quality_buttons(default) else (
+                    menus[0] if len(menus) == 1 and (default or not evidence) else None
+                )
+                controls = self._quality_buttons(menu) if menu else []
+                quality = {
+                    "requested": vmomo_quality, "selected": None,
+                    "available": list(dict.fromkeys(row["tier"] for row in controls)),
+                    "quality_button_clicked": False,
+                    "quality_menu_msg_id": menu.id if menu else None,
+                    "observed_button_labels": [row["label"] for row in controls],
+                }
+                result["quality_selection"] = quality
+                if not ordinary.get("observation_complete"):
+                    return fail("provider_timeout" if not evidence else "ambiguous_media", "media_wait")
+                if default is None and (vmomo_quality == "default" or error != "media_timeout" or menu is None):
+                    self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
+                    return fail(error, "media_wait")
+
+                selected = default
+                if vmomo_quality != "default":
+                    targets = [row for row in controls if row["tier"] == vmomo_quality]
+                    if len(targets) != 1:
+                        return fail("quality_selection_unavailable", "quality_selection")
+                    target = targets[0]
+                    quality["clicked_label"] = target["label"]
+                    explicit: dict[str, Any] = {}
+                    result["interactions"]["quality"] = explicit
+                    _emit_progress(on_progress, "quality_selection", requested_quality=vmomo_quality)
+                    source_document = getattr(getattr(menu, "document", None), "id", None)
+                    quality_messages = await self._click_and_observe(
+                        client, menu, target["position"], deadline,
+                        lambda msg: self._audio(msg) is not None and (
+                            msg.id != menu.id or msg.document.id != source_document
+                        ),
+                        cancel_requested, explicit,
+                    )
+                    quality["quality_button_clicked"] = explicit.get("click_attempted", False)
+                    evidence, selected, error = self._media_evidence(
+                        quality_messages, menu, candidate,
+                        expected_album or (self._album_claim(default) if default else ""),
+                        require_direct=late_risk or not default or not (expected_album or self._album_claim(default)),
+                        keywords=tuple(word for word in keywords if word.strip()),
+                    )
+                    result["quality_media_candidates"] = evidence
                     if _cancelled(cancel_requested):
-                        return {
-                            "success": False,
-                            "error": "operation_cancelled",
-                            "failure_stage": "media_wait",
-                            "selected_quality": selected_quality,
-                            **candidate_evidence,
-                        }
-                    polled = []
-                    async for response in client.iter_messages(self.bot, limit=20, min_id=watermark):
-                        response_id = getattr(response, "id", None)
-                        if not isinstance(response_id, int) or response_id in seen_message_ids:
-                            continue
-                        seen_message_ids.add(response_id)
-                        polled.append(response)
-                    for response in sorted(polled, key=lambda item: int(getattr(item, "id", 0))):
-                        for button_row in getattr(response, "buttons", None) or []:
-                            for button in button_row:
-                                label = str(getattr(button, "text", "") or "").strip()
-                                if label and label not in observed_button_labels:
-                                    observed_button_labels.append(label)
-                        controls = self._quality_buttons(response)
-                        if controls and selected_quality is None:
-                            available_qualities = list(dict.fromkeys(str(row["tier"]) for row in controls))
-                            quality_menu_msg_id = int(getattr(response, "id", 0) or 0) or None
-                            _emit_progress(
-                                on_progress,
-                                "quality_controls_observed",
-                                requested_quality=vmomo_quality,
-                                available_qualities=available_qualities,
-                                observed_button_labels=observed_button_labels,
-                            )
-                            target = next((row for row in controls if row["tier"] == vmomo_quality), None)
-                            if target is None:
-                                return {
-                                    "success": False,
-                                    "error": "quality_selection_unavailable",
-                                    "failure_stage": "quality_selection",
-                                    "available_qualities": available_qualities,
-                                    "observed_button_labels": observed_button_labels,
-                                    **candidate_evidence,
-                                }
-                            await target["button"].click()
-                            selected_quality = vmomo_quality
-                            quality_button_clicked = True
-                            _emit_progress(
-                                on_progress,
-                                "quality_selected",
-                                requested_quality=vmomo_quality,
-                                selected_quality=selected_quality,
-                                quality_button_clicked=True,
-                                available_qualities=available_qualities,
-                            )
-                            watermark = max(watermark, int(getattr(response, "id", watermark)))
-                            continue
-                        data = self._message_to_dict(response)
-                        if data.get("type") != "media_file":
-                            continue
-                        if vmomo_quality in {"HQ", "SQ"} and selected_quality != vmomo_quality:
-                            return {
-                                "success": False,
-                                "error": "quality_selection_unavailable",
-                                "failure_stage": "quality_selection",
-                                "available_qualities": available_qualities,
-                                "observed_button_labels": observed_button_labels,
-                                "media_received_before_selection": True,
-                                **candidate_evidence,
-                            }
-                        haystack = " ".join([
-                            str(data.get("text") or ""),
-                            str((data.get("file_info") or {}).get("file_name") or ""),
-                        ]).lower()
-                        matched = [k for k in lowered if k in haystack]
-                        if lowered and not matched:
-                            identity_mismatch = {
-                                "file_info": data.get("file_info") or {},
-                                "required_keywords": keywords,
-                            }
-                            continue
-                        selected = selected_quality or "default"
-                        evidence = {
-                            "requested": vmomo_quality,
-                            "selected": selected,
-                            "available": available_qualities,
-                            "quality_button_clicked": quality_button_clicked,
-                            "quality_menu_msg_id": quality_menu_msg_id,
-                            "observed_button_labels": observed_button_labels,
-                        }
-                        _emit_progress(
-                            on_progress,
-                            "media_received",
-                            media_msg_id=data.get("id"),
-                            requested_quality=vmomo_quality,
-                            selected_quality=selected,
-                            quality_button_clicked=quality_button_clicked,
-                        )
-                        return {
-                            "success": True,
-                            "media_msg_id": data.get("id"),
-                            "file_info": data.get("file_info") or {},
-                            "matched_keywords": matched,
-                            **candidate_evidence,
-                            "quality_selection": evidence,
-                        }
-                    await asyncio.sleep(2)
-                if vmomo_quality in {"HQ", "SQ"} and selected_quality is None:
-                    error = "provider_timeout"
-                    failure_stage = "quality_selection"
-                elif identity_mismatch is not None:
-                    error = "media_identity_mismatch"
-                    failure_stage = "media_wait"
-                else:
-                    error = "media_timeout"
-                    failure_stage = "media_wait"
+                        return fail("operation_cancelled", "media_wait")
+                    if explicit.get("error"):
+                        return fail(explicit["error"], "quality_selection")
+                    if not explicit.get("observation_complete"):
+                        return fail("provider_timeout" if not evidence else "ambiguous_media", "media_wait")
+                    if selected is None:
+                        self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
+                        return fail(error, "media_wait")
+
+                quality["selected"] = vmomo_quality
+                _emit_progress(on_progress, "media_received", media_msg_id=selected.id, selected_quality=vmomo_quality)
                 return {
-                    "success": False,
-                    "error": error,
-                    "failure_stage": failure_stage,
-                    "selected_quality": selected_quality,
-                    "available_qualities": available_qualities,
-                    "observed_button_labels": observed_button_labels,
-                    "quality_button_clicked": quality_button_clicked,
-                    "identity_mismatch": identity_mismatch,
-                    **candidate_evidence,
+                    **result,
+                    "success": True, "media_msg_id": selected.id, "media_version": self._version(selected),
+                    "file_info": self._file_info(selected),
                 }
             finally:
                 await client.disconnect()
 
         async def _bounded_request():
+            if not expected_candidate or not expected_candidate.get("page_version"):
+                return fail("candidate_binding_required", "candidate_lookup")
+            deadline = time.monotonic() + timeout
             try:
-                return await asyncio.wait_for(_request(), timeout=max(0.001, float(timeout)))
+                return await asyncio.wait_for(_request(deadline), timeout=timeout)
             except Exception as exc:
                 provider_error = _safe_provider_error(exc)
-                return {
-                    "success": False,
-                    "error": provider_error["error"],
-                    "failure_stage": "provider_io",
-                    "provider_error": provider_error,
-                    **candidate_evidence,
-                }
+                return {**fail(provider_error["error"], "provider_io"), "provider_error": provider_error}
 
         return self._run(_bounded_request())
 
@@ -579,6 +703,8 @@ class TelethonVmomoClient:
         deadline_monotonic: float | None = None,
         on_progress: ProgressCallback | None = None,
         cancel_requested: CancelCheck | None = None,
+        *,
+        expected_media_version: str | None = None,
     ) -> dict[str, Any]:
         async def _download():
             started_at = time.monotonic()
@@ -598,6 +724,8 @@ class TelethonVmomoClient:
                         "failure_stage": "media_download",
                         "media_msg_id": media_msg_id,
                     }
+                if expected_media_version is not None and self._version(msg) != expected_media_version:
+                    return {"success": False, "error": "stale_media", "failure_stage": "media_download"}
                 output_dir.mkdir(parents=True, exist_ok=True)
                 info = self._file_info(msg)
                 expected_size = int(info.get("size") or 0) or None

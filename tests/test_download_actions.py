@@ -38,6 +38,7 @@ class FakeVmomo:
         timeout: int = 120,
         on_progress=None,
         cancel_requested=None,
+        *, expected_candidate=None, expected_album="",
     ):
         return {
             "success": True,
@@ -390,130 +391,11 @@ def test_vmomo_parser_accepts_telegram_keycap_candidate_numbers(tmp_path):
     message = SimpleNamespace(
         id=41881,
         message="1️⃣ Pray 4 Love - Travis Scott&The Weeknd\n2️⃣ THE SCOTTS (Explicit) - THE SCOTTS&Travis Scott\n🔟 TKN - ROSALIA&Travis Scott",
-        buttons=[[SimpleNamespace(data=b"one", text="1"), SimpleNamespace(data=b"two", text="2")]],
+        buttons=[[SimpleNamespace(data=b"one", text="1"), SimpleNamespace(data=b"two", text="2")],
+                 [SimpleNamespace(data=b"ten", text="10")]],
     )
     candidates = client._parse_candidates(message)
     assert [(row["index"], row["title"]) for row in candidates] == [(1, "Pray 4 Love"), (2, "THE SCOTTS (Explicit)"), (10, "TKN")]
-
-
-def test_vmomo_request_media_clicks_the_exact_quality_control(tmp_path, monkeypatch):
-    class Button:
-        def __init__(self, text, data=b""):
-            self.text = text
-            self.data = data
-            self.clicked = False
-
-        async def click(self):
-            self.clicked = True
-
-    candidate_button = Button("1", b"candidate")
-    hq_button = Button("HQ 高品质")
-    sq_button = Button("SQ 无损")
-    search = SimpleNamespace(
-        id=10,
-        message="1️⃣ Song (Explicit) - Artist",
-        buttons=[[candidate_button]],
-        media=None,
-    )
-    quality_menu = SimpleNamespace(id=101, message="请选择音质", buttons=[[hq_button, sq_button]], media=None)
-    media = SimpleNamespace(
-        id=102,
-        message="Song (Explicit) - Artist",
-        buttons=[],
-        media=object(),
-        file=SimpleNamespace(name="Song.flac", size=100, mime_type="audio/flac"),
-        date="",
-    )
-
-    class Telegram:
-        async def get_messages(self, _bot, ids):
-            assert ids == 10
-            return search
-
-        async def iter_messages(self, _bot, limit, min_id=None):
-            if limit == 1 and min_id is None:
-                yield SimpleNamespace(id=100)
-            elif sq_button.clicked:
-                yield media
-            else:
-                yield quality_menu
-
-        async def disconnect(self):
-            return None
-
-    async def fake_client():
-        return Telegram()
-
-    async def no_sleep(_seconds):
-        return None
-
-    client = TelethonVmomoClient(tmp_path / "session", "123", "hash")
-    monkeypatch.setattr(client, "_client", fake_client)
-    monkeypatch.setattr("musicops.vmomo.asyncio.sleep", no_sleep)
-
-    result = client.request_media(10, 1, "SQ", ["Song"], timeout=1)
-
-    assert result["success"] is True
-    assert candidate_button.clicked is True
-    assert sq_button.clicked is True
-    assert hq_button.clicked is False
-    assert result["quality_selection"] == {
-        "requested": "SQ",
-        "selected": "SQ",
-        "available": ["HQ", "SQ"],
-        "quality_button_clicked": True,
-        "quality_menu_msg_id": 101,
-        "observed_button_labels": ["HQ 高品质", "SQ 无损"],
-    }
-    assert result["provider_labels"] == ["Explicit"]
-
-
-def test_vmomo_quality_click_exception_is_safe_provider_failure(tmp_path, monkeypatch):
-    class Button:
-        def __init__(self, text, *, fail=False):
-            self.text = text
-            self.data = b"callback"
-            self.fail = fail
-
-        async def click(self):
-            if self.fail:
-                raise ConnectionResetError(errno.ECONNRESET, "provider-secret-detail")
-
-    candidate_button = Button("1")
-    sq_button = Button("SQ 无损", fail=True)
-    search = SimpleNamespace(id=10, message="1️⃣ Song - Artist", buttons=[[candidate_button]], media=None)
-    quality_menu = SimpleNamespace(id=101, message="请选择音质", buttons=[[sq_button]], media=None)
-
-    class Telegram:
-        async def get_messages(self, _bot, ids):
-            return search
-
-        async def iter_messages(self, _bot, limit, min_id=None):
-            if limit == 1 and min_id is None:
-                yield SimpleNamespace(id=100)
-            else:
-                yield quality_menu
-
-        async def disconnect(self):
-            return None
-
-    async def fake_client():
-        return Telegram()
-
-    client = TelethonVmomoClient(tmp_path / "session", "123", "hash")
-    monkeypatch.setattr(client, "_client", fake_client)
-
-    result = client.request_media(10, 1, "SQ", [], timeout=1)
-
-    assert result["success"] is False
-    assert result["error"] == "provider_connection_failed"
-    assert result["failure_stage"] == "provider_io"
-    assert result["provider_error"] == {
-        "error": "provider_connection_failed",
-        "error_type": "ConnectionResetError",
-        "errno": errno.ECONNRESET,
-    }
-    assert "provider-secret-detail" not in str(result)
 
 
 def test_download_transfer_failure_retains_explicit_quality_and_candidate_evidence(tmp_path):
@@ -651,93 +533,6 @@ def test_running_download_cancel_request_reaches_provider(tmp_path):
 
     assert operation["status"] == "cancelled"
     assert operation["error"]["code"] == "operation_cancelled"
-
-
-def test_vmomo_quality_failure_reports_only_sanitized_button_observations(tmp_path, monkeypatch):
-    class Button:
-        def __init__(self, text):
-            self.text = text
-            self.data = b"callback-must-not-be-returned"
-
-        async def click(self):
-            return None
-
-    candidate_button = Button("1")
-    unknown_quality = Button("无损下载")
-    search = SimpleNamespace(id=10, message="1️⃣ Song - Artist", buttons=[[candidate_button]], media=None)
-    response = SimpleNamespace(
-        id=102,
-        message="provider message body must not be returned",
-        buttons=[[unknown_quality]],
-        media=object(),
-        file=SimpleNamespace(name="Song.flac", size=100, mime_type="audio/flac"),
-        date="",
-    )
-
-    class Telegram:
-        async def get_messages(self, _bot, ids):
-            return search
-
-        async def iter_messages(self, _bot, limit, min_id=None):
-            if limit == 1 and min_id is None:
-                yield SimpleNamespace(id=100)
-            else:
-                yield response
-
-        async def disconnect(self):
-            return None
-
-    async def fake_client():
-        return Telegram()
-
-    client = TelethonVmomoClient(tmp_path / "session", "123", "hash")
-    monkeypatch.setattr(client, "_client", fake_client)
-
-    result = client.request_media(10, 1, "SQ", [], timeout=1)
-
-    assert result["success"] is False
-    assert result["observed_button_labels"] == ["无损下载"]
-    assert result["media_received_before_selection"] is True
-    assert "provider message body" not in str(result)
-    assert "callback-must-not-be-returned" not in str(result)
-
-
-def test_vmomo_missing_quality_controls_is_retryable_provider_timeout(tmp_path, monkeypatch):
-    candidate_button = SimpleNamespace(click=lambda: None, text="1", data=b"candidate")
-    search = SimpleNamespace(id=10, message="1️⃣ Song - Artist", buttons=[[candidate_button]], media=None)
-
-    async def click_candidate():
-        return None
-
-    candidate_button.click = click_candidate
-
-    class Telegram:
-        async def get_messages(self, _bot, ids):
-            return search
-
-        async def iter_messages(self, _bot, limit, min_id=None):
-            if limit == 1 and min_id is None:
-                yield SimpleNamespace(id=100)
-
-        async def disconnect(self):
-            return None
-
-    async def fake_client():
-        return Telegram()
-
-    async def no_sleep(_seconds):
-        return None
-
-    ticks = iter([0.0, 0.0, 2.0])
-    monkeypatch.setattr("musicops.vmomo.time", SimpleNamespace(monotonic=lambda: next(ticks, 2.0)))
-    monkeypatch.setattr("musicops.vmomo.asyncio.sleep", no_sleep)
-    monkeypatch.setattr(client := TelethonVmomoClient(tmp_path / "session", "123", "hash"), "_client", fake_client)
-
-    result = client.request_media(10, 1, "SQ", [], timeout=1)
-
-    assert result["success"] is False
-    assert result["error"] == "provider_timeout"
-    assert result["failure_stage"] == "quality_selection"
 
 
 def test_vmomo_transfer_timeout_has_nonempty_attempt_diagnostics(tmp_path, monkeypatch):

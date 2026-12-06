@@ -22,7 +22,7 @@ from musicops.vmomo import VmomoClient, file_facts
 
 
 Quality = Literal["fast", "balanced", "accurate"]
-VmomoQuality = Literal["default", "HQ", "SQ"]
+VmomoQuality = Literal["default", "HQ", "SQ", "Hi-Res"]
 DownloadProfile = Literal["normalized_staged", "audio_only"]
 MetadataProvider = Literal["musicbrainz", "netease", "qq", "apple_music", "spotify"]
 MetadataSupplementField = Literal["title", "artist", "album", "album_artist", "date", "cover"]
@@ -251,18 +251,19 @@ class DownloadFetchInput(ActionInput):
     search_operation_id: str = Field(
         default="",
         max_length=200,
-        description="Required for normalized_staged; binds the selected candidate to a succeeded download.search operation.",
+        description="Identifies the succeeded download.search operation. Required for normalized_staged, recommended for audio_only.",
     )
     candidate_index: int = Field(ge=1, le=100)
     vmomo_quality: VmomoQuality
     operation_profile: DownloadProfile = Field(
         default="normalized_staged",
-        description="normalized_staged requires search and canonical metadata bindings; audio_only uses search_msg_id only.",
+        description="normalized_staged requires search and canonical metadata bindings; audio_only uses a trusted search result.",
     )
     metadata_operation_id: str = Field(default="", max_length=200, description="Required for normalized_staged.")
     manifest_sha256: str = Field(default="", max_length=64, description="Required for normalized_staged.")
     provider_track_id: str = Field(default="", max_length=200, description="Required for normalized_staged.")
     keywords: list[str] = Field(default_factory=list, max_length=20)
+    expected_album: str = Field(default="", max_length=500, description="Optional Vmomo album identity evidence used to constrain the selected media.")
     timeout: int = Field(
         default=300,
         ge=30,
@@ -288,7 +289,7 @@ class DownloadFetchInput(ActionInput):
         elif self.operation_profile == "audio_only":
             if self.search_msg_id is None:
                 raise ValueError("audio_only_download_requires_search_msg_id")
-            if self.search_operation_id or self.metadata_operation_id or self.manifest_sha256 or self.provider_track_id:
+            if self.metadata_operation_id or self.manifest_sha256 or self.provider_track_id:
                 raise ValueError("audio_only_download_cannot_use_normalized_binding")
         return self
 
@@ -809,11 +810,8 @@ def _download_candidate_sha256(candidate: dict[str, Any]) -> str:
     return hashlib.sha256(_canonical_json(_download_candidate_snapshot(candidate)).encode("utf-8")).hexdigest()
 
 
-def _download_binding_for_fetch(context: ActionContext, model: DownloadFetchInput) -> dict[str, Any] | None:
-    if model.operation_profile == "audio_only":
-        return None
-
-    search = context.store.get_operation(model.search_operation_id)
+def _download_search_candidate(context: ActionContext, operation_id: str, index: int) -> dict[str, Any]:
+    search = context.store.get_operation(operation_id)
     if search is None:
         raise ActionFailure("download_search_operation_not_found")
     if search.action != "download.search":
@@ -823,14 +821,43 @@ def _download_binding_for_fetch(context: ActionContext, model: DownloadFetchInpu
     candidates = [
         dict(candidate)
         for candidate in list(search.result.get("candidates") or [])
-        if int(candidate.get("index") or 0) == model.candidate_index
+        if int(candidate.get("index") or 0) == index
     ]
     if len(candidates) != 1:
-        raise ActionFailure("download_candidate_identity_not_unique", detail={"candidate_index": model.candidate_index})
+        raise ActionFailure("download_candidate_identity_not_unique", detail={"candidate_index": index})
     candidate = candidates[0]
     if not candidate.get("title") or not candidate.get("artist") or int(candidate.get("msg_id") or 0) <= 0:
         raise ActionFailure("download_candidate_identity_missing", detail={"candidate": candidate})
 
+    return candidate
+
+
+def _audio_only_candidate(context: ActionContext, model: DownloadFetchInput) -> dict[str, Any] | None:
+    if model.search_operation_id:
+        candidate = _download_search_candidate(context, model.search_operation_id, model.candidate_index)
+        if candidate["msg_id"] != model.search_msg_id:
+            raise ActionFailure("download_search_message_mismatch")
+        return candidate
+
+    # The legacy request names the originating search page, never a later
+    # pagination result. A bounded lookup may require an explicit operation ID.
+    matches = {
+        candidate["candidate_ref"]: candidate
+        for search in context.store.list_operations(action="download.search", status="succeeded", limit=500)
+        if search.input.get("query") and search.result
+        for candidate in search.result.get("candidates", [])
+        if candidate.get("msg_id") == model.search_msg_id
+        and candidate.get("index") == model.candidate_index
+        and candidate.get("candidate_ref")
+    }
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def _download_binding_for_fetch(context: ActionContext, model: DownloadFetchInput) -> dict[str, Any] | None:
+    if model.operation_profile == "audio_only":
+        return None
+
+    candidate = _download_search_candidate(context, model.search_operation_id, model.candidate_index)
     metadata = context.store.get_operation(model.metadata_operation_id)
     if metadata is None:
         raise ActionFailure("metadata_operation_not_found")
@@ -858,7 +885,7 @@ def _download_binding_for_fetch(context: ActionContext, model: DownloadFetchInpu
         "identity_match": identity_match,
     }]
     return {
-        "search_operation_id": search.id,
+        "search_operation_id": model.search_operation_id,
         "search_msg_id": int(candidate["msg_id"]),
         "candidate_index": model.candidate_index,
         "candidate": candidate,
@@ -872,9 +899,25 @@ def _download_binding_for_fetch(context: ActionContext, model: DownloadFetchInpu
     }
 
 
+def _download_observation_failure(result: dict[str, Any]) -> ActionFailure:
+    code = str(result.get("error") or "download_candidate_failed")
+    interacted = any(step.get("click_attempted") for step in result.get("interactions", {}).values())
+    stale = code in {"candidate_binding_required", "stale_candidate", "stale_provider_control"}
+    return ActionFailure(
+        code,
+        detail=result,
+        retryable=not interacted and code in {"provider_connection_failed", "provider_timeout"},
+        suggested_action="Run a fresh download.search and use its candidate binding." if stale else (
+            "Review the observed messages and operation outcome before requesting another click." if interacted else None
+        ),
+    )
+
+
 def _download_fetch(context: ActionContext, operation: OperationRecord, model: DownloadFetchInput) -> ActionResult:
     download_binding = _download_binding_for_fetch(context, model)
     search_msg_id = int((download_binding or {}).get("search_msg_id") or model.search_msg_id or 0)
+    expected_candidate = download_binding["candidate"] if download_binding else _audio_only_candidate(context, model)
+    expected_album = model.expected_album or str(((download_binding or {}).get("canonical_track") or {}).get("album") or "")
     output_dir = context.temporary_dir / operation.id
     started_monotonic = time.monotonic()
     deadline_monotonic = started_monotonic + model.timeout
@@ -912,19 +955,14 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
         timeout=max(1, int(deadline_monotonic - time.monotonic())),
         on_progress=report_progress,
         cancel_requested=lambda: context.store.is_cancel_requested(operation.id),
+        expected_candidate=expected_candidate,
+        expected_album=expected_album,
     )
     if requested.get("success") is False or requested.get("ok") is False:
         code = str(requested.get("error") or "download_candidate_failed")
         if code == "operation_cancelled":
             raise ActionFailure("operation_cancelled", detail=requested)
-        deterministic = {
-            "candidate_button_not_found",
-            "candidate_identity_unavailable",
-            "media_identity_mismatch",
-            "quality_selection_unavailable",
-            "search_message_not_found",
-        }
-        raise ActionFailure(code, detail=requested, retryable=code not in deterministic)
+        raise _download_observation_failure(requested)
     media_msg_id = int(requested.get("media_msg_id") or 0)
     if media_msg_id <= 0:
         raise ActionFailure("download_media_id_missing", detail=requested)
@@ -960,7 +998,7 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
                 "media_msg_id": media_msg_id,
             },
         )
-    if model.vmomo_quality in {"HQ", "SQ"} and quality_selection.get("quality_button_clicked") is not True:
+    if model.vmomo_quality != "default" and quality_selection.get("quality_button_clicked") is not True:
         raise ActionFailure(
             "quality_selection_evidence_missing",
             detail={
@@ -999,6 +1037,7 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
             deadline_monotonic=deadline_monotonic,
             on_progress=report_progress,
             cancel_requested=lambda: context.store.is_cancel_requested(operation.id),
+            **({"expected_media_version": requested["media_version"]} if requested.get("media_version") else {}),
         )
         if payload.get("success") is False or payload.get("ok") is False:
             error = str(payload.get("error") or "download_failed")
@@ -1016,7 +1055,9 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
                 "media_msg_id": media_msg_id,
             }
             code = "download_deadline_exceeded" if error == "download_deadline_exceeded" else "download_fetch_failed"
-            raise ActionFailure(code, detail=detail, retryable=True)
+            if error == "stale_media":
+                raise ActionFailure(error, detail=detail)
+            raise ActionFailure(code, detail=detail, retryable=False)
         path = Path(str(payload.get("file_path") or "")).resolve()
         root = context.temporary_dir.resolve()
         if root not in path.parents or not path.is_file():
@@ -1029,7 +1070,7 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
             "",
         )
         quality_filename_warning = None
-        if model.vmomo_quality in {"HQ", "SQ"} and filename_quality and filename_quality != model.vmomo_quality:
+        if model.vmomo_quality != "default" and filename_quality and filename_quality != model.vmomo_quality:
             quality_filename_warning = {
                 "code": "filename_quality_untrusted",
                 "filename_quality": filename_quality,
