@@ -6,6 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
+
+from conftest import TOKEN, submit, wait_for_operation
+from musicops.api import create_app
 
 from musicops.vmomo import TelethonVmomoClient
 
@@ -265,3 +269,58 @@ def test_synthetic_controls_missing_tier_does_not_fallback(replay):
     assert result["error"] == "quality_selection_unavailable"
     assert result["quality_selection"]["observed_button_labels"] == ["SQ"]
     assert len(telegram.clicks) == 1
+
+
+@pytest.mark.parametrize("quality", ["default", "SQ"])
+def test_real_p2_inspect_action_leaves_audio_on_telegram(replay, tmp_path, monkeypatch, quality):
+    provider, telegram = replay
+    monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
+    rows = telegram.load("p2-quality")
+    sent, page, default, first, target, last = rows[4:10]
+    telegram.on_search = [sent, page]
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [default]
+    telegram.on_click[(default.id, "SQ")] = [first, target, last]
+    app = create_app(tmp_path / "isolated-api", TOKEN, vmomo_client=provider)
+    with TestClient(app) as client:
+        search = submit(client, "download.search", {"query": QUERY}, "inspect-search")
+        operation_id = search.json()["operation"]["operation_id"]
+        search_result = wait_for_operation(client, operation_id)["result"]
+        candidate_ref = search_result["candidates"][0]["candidate_ref"]
+        response = submit(client, "download.inspect", {
+            "search_operation_id": operation_id,
+            "candidate_ref": candidate_ref,
+            "expected_album": "JJ陆",
+            "vmomo_quality": quality,
+        }, "inspect-candidate")
+        operation = wait_for_operation(client, response.json()["operation"]["operation_id"])
+    if quality == "default":
+        assert operation["status"] == "succeeded"
+        result = operation["result"]
+        assert result["audio_availability"] == "observed"
+        assert result["selected_media"]["duration"]["source"] == "telegram_document"
+        assert result["available_quality_labels"] == ["Hi-Res", "HQ", "SQ"]
+    else:
+        assert operation["status"] == "failed"
+        assert operation["error"]["code"] == "ambiguous_media"
+        assert operation["error"]["retryable"] is False
+        result = operation["error"]["detail"]
+        assert result["audio_availability"] == "unknown"
+        target_media = result["quality_media_candidates"][1]
+        assert target_media["duration"] == {
+            "source": "bot_caption", "seconds": 233, "telegram_document_seconds": 0, "bot_caption_seconds": 233,
+        }
+        assert target_media["estimated_average_kbps"] == 1666.27
+        assert target_media["verified_audio"] is None
+    assert result["audio_transferred"] is False
+    assert telegram.downloads == 0
+
+
+def test_synthetic_no_duration_omits_average_rate(replay):
+    provider, telegram = replay
+    _, _, media, *_ = telegram.load("p2-quality")
+    media.document.attributes[0].duration = 0
+    media.message = "Album: JJ陆"
+    described = provider._media_description(media, provider._audio(media))
+    assert described["duration"]["source"] is None
+    assert described["estimated_average_kbps"] is None
+    assert described["estimate_basis"] is None

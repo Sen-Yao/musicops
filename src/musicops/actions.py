@@ -242,6 +242,18 @@ class DownloadSearchInput(ActionInput):
     timeout: int = Field(default=90, ge=5, le=300)
 
 
+class DownloadInspectInput(ActionInput):
+    search_operation_id: str = Field(min_length=1, max_length=200, description="Succeeded download.search operation ID.")
+    candidate_ref: str = Field(pattern=r"^[0-9a-f]{64}$", description="Opaque candidate reference from that search result.")
+    vmomo_quality: VmomoQuality = Field(
+        default="default", description="default observes the ordinary click; an explicit label also clicks that displayed control.",
+    )
+    expected_album: str = Field(
+        default="", max_length=500, description="Optional expected album; all selected media must carry a compatible Vmomo album claim.",
+    )
+    timeout: int = Field(default=30, ge=10, le=120, description="Total observation deadline in seconds.")
+
+
 class DownloadFetchInput(ActionInput):
     search_msg_id: int | None = Field(
         default=None,
@@ -810,7 +822,9 @@ def _download_candidate_sha256(candidate: dict[str, Any]) -> str:
     return hashlib.sha256(_canonical_json(_download_candidate_snapshot(candidate)).encode("utf-8")).hexdigest()
 
 
-def _download_search_candidate(context: ActionContext, operation_id: str, index: int) -> dict[str, Any]:
+def _download_search_candidate(
+    context: ActionContext, operation_id: str, index: int | None = None, *, candidate_ref: str | None = None,
+) -> dict[str, Any]:
     search = context.store.get_operation(operation_id)
     if search is None:
         raise ActionFailure("download_search_operation_not_found")
@@ -821,10 +835,13 @@ def _download_search_candidate(context: ActionContext, operation_id: str, index:
     candidates = [
         dict(candidate)
         for candidate in list(search.result.get("candidates") or [])
-        if int(candidate.get("index") or 0) == index
+        if (index is None or candidate.get("index") == index)
+        and (candidate_ref is None or candidate.get("candidate_ref") == candidate_ref)
     ]
     if len(candidates) != 1:
-        raise ActionFailure("download_candidate_identity_not_unique", detail={"candidate_index": index})
+        raise ActionFailure("download_candidate_identity_not_unique", detail={
+            "candidate_index": index, "candidate_ref": candidate_ref,
+        })
     candidate = candidates[0]
     if not candidate.get("title") or not candidate.get("artist") or int(candidate.get("msg_id") or 0) <= 0:
         raise ActionFailure("download_candidate_identity_missing", detail={"candidate": candidate})
@@ -911,6 +928,33 @@ def _download_observation_failure(result: dict[str, Any]) -> ActionFailure:
             "Review the observed messages and operation outcome before requesting another click." if interacted else None
         ),
     )
+
+
+def _download_inspect(context: ActionContext, operation: OperationRecord, model: DownloadInspectInput) -> ActionResult:
+    candidate = _download_search_candidate(context, model.search_operation_id, candidate_ref=model.candidate_ref)
+
+    def report_progress(event: dict[str, Any]) -> None:
+        payload = dict(event)
+        context.progress(operation.id, str(payload.pop("stage")), **payload)
+
+    observed = context.vmomo_client.request_media(
+        candidate["msg_id"], candidate["index"], model.vmomo_quality, [],
+        timeout=model.timeout,
+        on_progress=report_progress,
+        cancel_requested=lambda: context.store.is_cancel_requested(operation.id),
+        expected_candidate=candidate,
+        expected_album=model.expected_album,
+    )
+    result = {
+        **observed,
+        "provider": "vmomo",
+        "audio_transferred": False,
+        "audio_availability": "observed" if observed.get("success") is True else "unknown",
+    }
+    result.pop("media_version", None)
+    if observed.get("success") is not True:
+        raise _download_observation_failure(result)
+    return ActionResult({"ok": True, **result})
 
 
 def _download_fetch(context: ActionContext, operation: OperationRecord, model: DownloadFetchInput) -> ActionResult:
@@ -1115,6 +1159,7 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
         "candidate_identity": candidate_identity,
         "provider_labels": provider_labels,
         "quality_selection": quality_selection,
+        "media_description": requested.get("selected_media"),
         "transfer": {
             "attempts": payload.get("attempts"),
             "attempts_total": model.retries + 1,
@@ -1555,6 +1600,11 @@ def build_registry() -> dict[str, Action]:
         Action("navidrome.verify", NavidromeVerifyInput, _navidrome_verify, availability=_navidrome_available),
         Action("navidrome.refresh", NoInput, _navidrome_refresh, risk="service_refresh", availability=_navidrome_available),
         Action("download.search", DownloadSearchInput, _download_search, risk="external_service", availability=_vmomo_available),
+        Action(
+            "download.inspect", DownloadInspectInput, _download_inspect,
+            risk="external_service", confirmation_policy="explicit_intent_sufficient",
+            availability=_vmomo_available, lease_recovery_safe=False, max_attempts=1,
+        ),
         Action("download.fetch", DownloadFetchInput, _download_fetch, risk="temporary_download", availability=_vmomo_available, lease_recovery_safe=False, max_attempts=1),
         Action("metadata.search", MetadataSearchInput, _metadata_search, risk="external_service", availability=_metadata_available),
         Action("metadata.fetch", MetadataFetchInput, _metadata_fetch, risk="external_service", availability=_metadata_available),
@@ -1689,6 +1739,21 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "preconditions": ["Proceed only when local search is complete and no qualifying local track was accepted."],
         "dependencies": ["Pass its operation ID and candidate index to download.fetch."],
         "returns": ["candidate list, candidate identities, search_msg_id, and operation evidence"],
+    },
+    "download.inspect": {
+        "summary": "Observe one bound Vmomo candidate and optionally one displayed quality label without transferring audio.",
+        "preconditions": [
+            "Use a succeeded download.search operation ID and candidate_ref from its result.",
+            "Use when the user requests candidate or quality evidence. For an explicit quality, use its exact advertised tier.",
+        ],
+        "dependencies": ["Use the candidate_ref from the search operation for each inspection."],
+        "returns": [
+            "candidate_identity, quality_selection, interactions, and audio_transferred=false",
+            "default_media_candidates, optional quality_media_candidates, and selected_media if attributable",
+            "media file descriptors, declared duration sources and estimated average data rates; verified_audio is null",
+            "Structured failure detail preserves observed media and leaves availability unknown when attribution fails.",
+        ],
+        "side_effects": ["Clicks the Vmomo candidate and optionally one quality control. The Bot may send media messages."],
     },
     "download.fetch": {
         "summary": "Transfer one selected provider candidate into MusicOps temporary storage.",

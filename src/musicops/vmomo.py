@@ -493,6 +493,40 @@ class TelethonVmomoClient:
         match = re.search(r"^Album:[ \t]*([^\r\n]+)", getattr(msg, "message", "") or "", re.MULTILINE)
         return match[1].strip() if match else ""
 
+    @staticmethod
+    def _caption_duration(text: str) -> int | None:
+        match = re.search(r"^Duration:[ \t]*(?:(\d+):)?(\d+):([0-5]\d)\b", text, re.MULTILINE)
+        if not match:
+            return None
+        hours, minutes, seconds = (int(part or 0) for part in match.groups())
+        return hours * 3600 + minutes * 60 + seconds or None
+
+    def _media_description(self, msg: Any, audio: Any) -> dict[str, Any]:
+        caption = getattr(msg, "message", "") or ""
+        info = self._file_info(msg)
+        telegram_duration = int(audio.duration or 0)
+        caption_duration = self._caption_duration(caption)
+        duration = telegram_duration if telegram_duration > 0 else caption_duration
+        source = "telegram_document" if telegram_duration > 0 else "bot_caption" if caption_duration else None
+        size = info["size"]
+        average_kbps = round(size * 8 / duration / 1000, 2) if size and duration else None
+        return {
+            "media_msg_id": msg.id,
+            "file_info": {**info, "extension": Path(info["file_name"] or "").suffix or None},
+            "declared": {"title": audio.title, "artist": audio.performer, "album": self._album_claim(msg)},
+            "duration": {
+                "seconds": duration, "source": source,
+                "telegram_document_seconds": telegram_duration, "bot_caption_seconds": caption_duration,
+            },
+            "estimated_average_kbps": average_kbps,
+            "estimate_basis": {
+                "formula": "file_size_bytes * 8 / declared_duration_seconds / 1000",
+                "file_size_bytes": size, "declared_duration_seconds": duration,
+            } if average_kbps is not None else None,
+            "visible_quality_labels": [control["label"] for control in self._quality_buttons(msg)],
+            "verified_audio": None,
+        }
+
     def _media_evidence(
         self, messages, source, candidate, expected_album, require_direct=False, keywords=(),
     ) -> tuple[list[dict[str, Any]], Any | None, str]:
@@ -503,8 +537,8 @@ class TelethonVmomoClient:
             audio = self._audio(msg)
             if audio is None:
                 continue
-            info = self._file_info(msg)
-            declared = {"title": audio.title, "artist": audio.performer, "album": self._album_claim(msg)}
+            description = self._media_description(msg, audio)
+            declared = description["declared"]
             identity = compare_track_identities(candidate, declared)
             identity_statuses = {"exact", "equivalent_display_variant", "truncated_provider_field"}
             fields = identity["fields"]
@@ -516,13 +550,12 @@ class TelethonVmomoClient:
             association = "source_edit" if msg.id == source.id else "reply_to_source" if direct else (
                 "unrelated_reply" if reply is not None else "new_unthreaded_message"
             )
-            haystack = identity_key(" ".join(str(value or "") for value in (*declared.values(), info["file_name"])))
+            haystack = identity_key(" ".join(str(value or "") for value in (*declared.values(), description["file_info"]["file_name"])))
             keyword_match = not keywords or any(identity_key(word) in haystack for word in keywords)
             evidence.append({
-                "media_msg_id": msg.id,
-                "file_info": info,
-                "declared": declared,
+                **description,
                 "association": association,
+                "version": "edited_source" if msg.id == source.id else "new_message",
                 "identity_matches": identity_matches,
                 "album_matches": album_match if expected_album else None,
             })
@@ -673,6 +706,9 @@ class TelethonVmomoClient:
                         return fail(error, "media_wait")
 
                 quality["selected"] = vmomo_quality
+                selected_description = next(row for row in evidence if row["media_msg_id"] == selected.id)
+                result["selected_media"] = selected_description
+                result["available_quality_labels"] = quality["observed_button_labels"]
                 _emit_progress(on_progress, "media_received", media_msg_id=selected.id, selected_quality=vmomo_quality)
                 return {
                     **result,

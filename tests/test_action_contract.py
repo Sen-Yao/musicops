@@ -12,7 +12,7 @@ from musicops.api import create_app
 EXPECTED_ACTIONS = {
     "library.search", "library.read", "library.album_diagnose", "library.album_metadata_audit",
     "library.add", "library.update_metadata", "library.update_lyrics", "library.update_cover", "library.move", "library.delete",
-    "download.search", "download.fetch", "lyrics.search", "lyrics.fetch", "lyrics.resolve_masks", "audio.transcribe",
+    "download.search", "download.inspect", "download.fetch", "lyrics.search", "lyrics.fetch", "lyrics.resolve_masks", "audio.transcribe",
     "metadata.search", "metadata.fetch", "library.import.prepare", "library.import",
     "navidrome.search", "navidrome.verify", "navidrome.refresh", "temporary.inspect", "temporary.delete",
 }
@@ -73,6 +73,12 @@ def test_action_catalog_is_authenticated_complete_and_manager_free(tmp_path):
 
         search_schema = by_name["download.search"]["input_schema"]
         fetch_schema = by_name["download.fetch"]["input_schema"]
+        inspection = by_name["download.inspect"]
+        assert inspection["confirmation_policy"] == "explicit_intent_sufficient"
+        assert inspection["lease_recovery_safe"] is False
+        assert inspection["operation_max_attempts"] == 1
+        assert set(inspection["input_schema"]["required"]) == {"search_operation_id", "candidate_ref"}
+        assert "Bot may send media messages" in inspection["guidance"]["side_effects"][0]
         metadata_fetch_schema = by_name["metadata.fetch"]["input_schema"]
         album_audit_schema = by_name["library.album_metadata_audit"]["input_schema"]
         assert {"max_scanned", "lookup_candidates", "candidate_limit"} <= set(album_audit_schema["properties"])
@@ -86,7 +92,7 @@ def test_action_catalog_is_authenticated_complete_and_manager_free(tmp_path):
         assert "download.validate" not in by_name
         assert "Required for normalized_staged" in fetch_schema["properties"]["search_operation_id"]["description"]
         assert "derives it from search_operation_id" in fetch_schema["properties"]["search_msg_id"]["description"]
-        assert fetch_schema["properties"]["vmomo_quality"]["enum"] == ["default", "HQ", "SQ"]
+        assert fetch_schema["properties"]["vmomo_quality"]["enum"] == ["default", "HQ", "SQ", "Hi-Res"]
         assert "Total download.fetch deadline" in fetch_schema["properties"]["timeout"]["description"]
         assert "additional media-transfer attempts" in fetch_schema["properties"]["retries"]["description"]
         assert by_name["download.fetch"]["operation_max_attempts"] == 1
