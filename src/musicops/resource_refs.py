@@ -49,8 +49,11 @@ def _payload(value: Any, *, detail: dict[str, Any]) -> str:
 
 def _file_source_path(context: ActionContext, source: str, target: str) -> Path:
     library = context.library_inspector
-    lookup = library.resolve_path(source)
-    target_lookup = library.resolve_path(target)
+    try:
+        lookup = library.resolve_path(source)
+        target_lookup = library.resolve_path(target)
+    except (OSError, RuntimeError) as exc:
+        raise ActionFailure("resource_path_invalid") from exc
     if not lookup.get("ok") or not target_lookup.get("ok"):
         raise ActionFailure("resource_path_invalid", detail={"source_file_path": source, "target_file_path": target})
     if not lookup["is_file"]:
@@ -309,7 +312,10 @@ def diagnose_search_collection(
     def file_match(path: str, snapshot: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         nonlocal location_checks
         location_checks += 1
-        location = library.resolve_path(path)
+        try:
+            location = library.resolve_path(path)
+        except (OSError, RuntimeError):
+            return "invalid_path", None
         if not location.get("ok"):
             return "invalid_path", None
         if not location.get("is_file"):

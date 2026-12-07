@@ -183,7 +183,10 @@ class LibraryInspector:
 
     def embedded_lyrics(self, file_path: str, tag: str | None, expected_sha256: str | None) -> tuple[str, str]:
         _, _, tags = self._embedded_resource_file(file_path)
-        alternatives = _lyrics_tag_values(tags)
+        try:
+            alternatives = _lyrics_tag_values(tags)
+        except Exception as exc:
+            raise ValueError("resource_file_unreadable") from exc
         if tag:
             alternatives = [entry for entry in alternatives if entry[0] == tag]
         if expected_sha256:
@@ -209,7 +212,7 @@ class LibraryInspector:
             raise ValueError("resource_file_missing")
         try:
             audio = MutagenFile(path) if MutagenFile else None
-        except (OSError, ValueError) as exc:
+        except Exception as exc:
             raise ValueError("resource_file_unreadable") from exc
         if audio is None:
             raise ValueError("resource_file_format_unsupported")

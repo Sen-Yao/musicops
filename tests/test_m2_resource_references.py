@@ -82,6 +82,10 @@ def test_cover_strict_review_snapshot_and_replay(tmp_path, files):
         assert replay.json()["approval"]["approval_id"] == approval["approval_id"]
         assert client.get(approval["review_path"], headers=HEADERS).status_code == 409
         assert submit(client, "library.update_cover", body, "cover-new-intent").json()["error"]["code"] == "resource_file_missing"
+        source.write_bytes(b"fLaC" + bytes(15))
+        invalid = submit(client, "library.update_cover", body, "cover-corrupt-flac")
+        assert invalid.status_code == 422
+        assert invalid.json()["error"]["code"] == "resource_file_unreadable"
 
 
 def test_lyrics_variants_and_changed_source(tmp_path, files):
