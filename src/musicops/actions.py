@@ -17,6 +17,7 @@ from musicops.identity import artist_identity_compatible, compare_track_identiti
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
 from musicops.masked_lyrics import MASK_PATTERN, resolve_masked_lyrics
+from musicops.metadata_dates import RELEASE_DATE_DESCRIPTION, valid_release_date
 from musicops.store import MusicOpsStore, OperationRecord
 from musicops.vmomo import VmomoClient, file_facts
 
@@ -236,17 +237,39 @@ class NavidromeSearchInput(ActionInput):
     limit: int = Field(default=20, ge=1, le=100)
 
 
+class NavidromeAlbumGroupExpectation(ActionInput):
+    album_id: str | None = Field(default=None, min_length=1, max_length=500)
+    release_date: str | None = Field(default=None, description="Exact indexed release date from getAlbum. Empty string expects the field to be unreported.")
+
+    @model_validator(mode="after")
+    def validate_expectation(self) -> "NavidromeAlbumGroupExpectation":
+        if self.album_id is None and self.release_date is None:
+            raise ValueError("album_group_expectation_requires_album_id_or_release_date")
+        if self.release_date is not None and not valid_release_date(self.release_date, allow_empty=True):
+            raise ValueError("invalid_index_release_date")
+        return self
+
+
 class NavidromeVerifyInput(ActionInput):
     file_path: str = Field(min_length=1, max_length=2000)
     query: str = Field(default="", max_length=500)
-    expected_metadata: dict[str, Any] = Field(default_factory=dict)
+    expected_metadata: dict[str, Any] = Field(
+        default_factory=dict, description="Compare indexed title, artist, album and album_artist. Use library.read for file dates and expected_album_group for indexed release_date.",
+    )
     expected_present: bool = True
     match_strategy: Literal["exact_path", "unique_metadata"] = "exact_path"
+    expected_album_group: NavidromeAlbumGroupExpectation | None = Field(
+        default=None, description="Require an observed Navidrome album ID or release date for an exact-path presence check.",
+    )
 
     @model_validator(mode="after")
     def validate_match_strategy(self) -> "NavidromeVerifyInput":
         if self.match_strategy == "unique_metadata" and not self.expected_metadata:
             raise ValueError("expected_metadata_required_for_unique_metadata")
+        if self.expected_metadata.keys() & {"date", "release_date", "releasedate", "original_date", "originaldate", "year"}:
+            raise ValueError("Date fields require library.read or expected_album_group.release_date")
+        if self.expected_album_group is not None and (not self.expected_present or self.match_strategy != "exact_path"):
+            raise ValueError("album_group_expectation_requires_exact_path_presence")
         return self
 
 
@@ -446,7 +469,17 @@ class TemporaryInput(ActionInput):
 
 class MetadataPatchItem(ActionInput):
     file_path: str = Field(min_length=1, max_length=2000)
-    fields: dict[str, Any] = Field(min_length=1, max_length=20)
+    fields: dict[str, Any] = Field(
+        min_length=1, max_length=20,
+        description=("Supported fields: title, artist, album, album_artist, date, release_date, "
+                     "track_number, track_total, disc_number, disc_total. " + RELEASE_DATE_DESCRIPTION),
+    )
+
+    @model_validator(mode="after")
+    def validate_release_date(self) -> "MetadataPatchItem":
+        if "release_date" in self.fields and not valid_release_date(self.fields["release_date"], allow_empty=True):
+            raise ValueError("invalid_release_date: " + RELEASE_DATE_DESCRIPTION)
+        return self
 
 
 class UpdateMetadataInput(ActionInput):
@@ -713,6 +746,14 @@ def _album_diagnose(context: ActionContext, _operation: OperationRecord, model: 
     if model.index_song_ids is not None:
         if context.navidrome_client.configured():
             result["index_group_evidence"] = context.navidrome_client.selected_album_group_evidence(model.index_song_ids)
+            if any(row["field"] == "release_date" for row in result["index_group_evidence"]["group_field_differences"]):
+                result["release_date_mapping"] = {
+                    "index_source": "navidrome_getAlbum",
+                    "file_source": "local_tracks[].date_tags.release_date",
+                    "patch_action": "library.update_metadata",
+                    "patch_field": "release_date",
+                    "description": RELEASE_DATE_DESCRIPTION,
+                }
         else:
             result["index_group_evidence"] = {"observation_status": "inconclusive", "reason": "navidrome_not_configured"}
     return ActionResult(result)
@@ -859,6 +900,19 @@ def _navidrome_verify(context: ActionContext, _operation: OperationRecord, model
     payload["verified"] = bool(payload.get("matched")) == model.expected_present
     if not payload["verified"]:
         raise ActionFailure("navidrome_expectation_not_met", detail=payload, retryable=True)
+    if model.expected_album_group is not None:
+        expected = model.expected_album_group.model_dump(exclude_none=True)
+        rows = payload["matched_rows"]
+        album_id = rows[0].get("albumId") if len(rows) == 1 else None
+        navidrome = context.navidrome_client
+        observed = navidrome.album_identity_by_id(album_id) if album_id else {}
+        scanning = navidrome.scan_in_progress()
+        confirmed = scanning is False and observed.get("status") == "observed"
+        payload["album_group_evidence"] = {"expected": expected, "observed": observed, "scan_in_progress": scanning}
+        payload["verified"] = confirmed and all(observed.get(key) == value for key, value in expected.items())
+        if not payload["verified"]:
+            code = "navidrome_album_group_mismatch" if confirmed else "navidrome_album_group_unconfirmed"
+            raise ActionFailure(code, detail=payload, retryable=True)
     return ActionResult(payload)
 
 
@@ -1791,6 +1845,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "dependencies": ["Use library.search or a prior MusicOps file operation to obtain file_path."],
         "returns": [
             "exists and selected evidence for the current file",
+            "With metadata selected, date_tags identifies concrete FLAC or ID3 date tags, their values and patch support.",
             "audio.evidence_source=live_file, bitrate_bps, sample_rate_hz, bit_depth, and bitrate_mode when audio is selected and the file exists. Unknown properties are null.",
         ],
         "example": {
@@ -1802,7 +1857,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.album_diagnose": {
         "summary": "Compare library file metadata with the intended release and optionally inspect selected Navidrome album groups.",
         "preconditions": ["Bound the local diagnosis with candidate_paths. Supply at least two distinct current index_song_ids for observation of actual grouping."],
-        "returns": ["File metadata, canonical differences, dry-run repair suggestions; optional index_group_evidence with observed album IDs, release-date differences, scan status, and unknowns."],
+        "returns": ["File metadata with date_tags, canonical differences, dry-run repair suggestions; optional index_group_evidence with observed album IDs, scan status, and unknowns. A release-date difference includes the corresponding file and patch field."],
         "side_effects": ["Read-only. The index grouping is a separate observation from release identity; no repair is applied."],
     },
     "navidrome.search": {
@@ -1817,6 +1872,11 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "request_id": "example-navidrome-search-001",
             "note": "Fictitious read-only example",
         },
+    },
+    "navidrome.verify": {
+        "summary": "Verify an indexed path and optionally its current album group.",
+        "preconditions": ["Use library.read to verify exact file dates. expected_album_group compares index values through getAlbum and requires a completed scan and a unique exact-path hit."],
+        "returns": ["Path match and optional album_group_evidence with expected and observed group properties and scan status."],
     },
     "metadata.search": {
         "summary": "Find candidate canonical releases from configured metadata providers.",
@@ -1912,8 +1972,8 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "library.update_metadata": {
         "summary": "Apply explicit metadata field patches to confirmed library paths.",
-        "preconditions": ["Confirm the live file identity and supply only changes to the fields supported by the input contract."],
-        "returns": ["Per-file mutation and read-back verification."],
+        "preconditions": ["Confirm the live file identity and use library.read date_tags for format-specific support.", RELEASE_DATE_DESCRIPTION],
+        "returns": ["Per-file mutation and file-tag read-back. Use navidrome.verify for separate index confirmation."],
     },
     "library.update_cover": {
         "summary": "Write a selected image to confirmed library paths.",

@@ -11,6 +11,8 @@ from time import perf_counter
 from typing import Any, Literal
 import unicodedata
 
+from musicops.metadata_dates import DATE_TAGS, valid_release_date
+
 try:
     from mutagen import File as MutagenFile
 except Exception:  # pragma: no cover - import failure is surfaced in evidence payload
@@ -22,9 +24,9 @@ except Exception:  # pragma: no cover - import failure is surfaced in patch payl
     FLAC = Picture = None  # type: ignore[assignment]
 
 try:
-    from mutagen.id3 import APIC, TALB, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, USLT
+    from mutagen.id3 import APIC, TALB, TDRC, TDRL, TIT2, TPE1, TPE2, TPOS, TRCK, USLT
 except Exception:  # pragma: no cover - import failure is surfaced in patch payload
-    APIC = TALB = TDRC = TIT2 = TPE1 = TPE2 = TPOS = TRCK = USLT = None  # type: ignore[assignment]
+    APIC = TALB = TDRC = TDRL = TIT2 = TPE1 = TPE2 = TPOS = TRCK = USLT = None  # type: ignore[assignment]
 
 try:
     from mutagen.mp4 import MP4, MP4Cover
@@ -38,6 +40,7 @@ ALLOWED_METADATA_PATCH_FIELDS = {
     "album",
     "album_artist",
     "date",
+    "release_date",
     "track_number",
     "track_total",
     "disc_number",
@@ -52,6 +55,8 @@ _TAG_ALIASES_BY_FORMAT = {
         "album": ["album"],
         "album_artist": ["albumartist", "album_artist"],
         "date": ["date", "year"],
+        "release_date": [DATE_TAGS["flac"]["release_date"].lower()],
+        "original_date": [DATE_TAGS["flac"]["original_date"].lower()],
         "track_number": ["tracknumber", "track"],
         "track_total": ["tracktotal", "totaltracks"],
         "disc_number": ["discnumber", "disc"],
@@ -63,6 +68,8 @@ _TAG_ALIASES_BY_FORMAT = {
         "album": ["TALB", "album"],
         "album_artist": ["TPE2", "albumartist", "album_artist"],
         "date": ["TDRC", "TYER", "date", "year"],
+        "release_date": [DATE_TAGS["mp3"]["release_date"]],
+        "original_date": [DATE_TAGS["mp3"]["original_date"]],
         "track_number": ["TRCK", "tracknumber", "track"],
         "disc_number": ["TPOS", "discnumber", "disc"],
     },
@@ -701,6 +708,7 @@ class LibraryInspector:
                     "file_path": rel,
                     "format": evidence.get("format") or suffix,
                     "metadata": metadata,
+                    "date_tags": evidence.get("date_tags", {}),
                     "warnings": evidence.get("warnings") or [],
                 })
         canonical = _normalize_canonical_tracks(canonical_tracks or [])
@@ -767,10 +775,24 @@ class LibraryInspector:
         if audio is None:
             return {**base, "ok": False, "error_type": "unsupported_audio", "detail": "mutagen could not identify file"}
 
-        tags = getattr(audio, "tags", None) or {}
+        tags = getattr(audio, "tags", None)
+        if tags is None:
+            tags = {}
         warnings: list[dict[str, str]] = []
         audio_format = resolved.suffix.lower().lstrip(".")
         metadata = _extract_metadata(tags, audio_format=audio_format, warnings=warnings) if "metadata" in requested else {}
+        date_tags = {}
+        if "metadata" in requested and audio_format in DATE_TAGS:
+            for field, tag in DATE_TAGS[audio_format].items():
+                key = tag.lower() if audio_format == "flac" else tag
+                value = _tag_value(tags, key, warnings=warnings, field=field)
+                date_tags[field] = {
+                    "tag": tag,
+                    "value": _stringify(value) if value is not None else None,
+                    "writable": field == "date" or (field == "release_date" and (
+                        audio_format == "flac" or getattr(tags, "version", ())[:2] == (2, 4)
+                    )),
+                }
         wants_lyrics = bool(requested & {"lyrics_summary", "lyrics_text"})
         lyrics_text, lyrics_source = _extract_lyrics(tags, warnings=warnings) if wants_lyrics else ("", "")
         wants_cover = bool(requested & {"cover_summary", "cover_data"})
@@ -805,6 +827,7 @@ class LibraryInspector:
         return {
             **base,
             "metadata": metadata,
+            **({"date_tags": date_tags} if date_tags else {}),
             "lyrics": lyrics_info,
             "cover": cover_info,
             "audio_type": audio.__class__.__name__,
@@ -1274,6 +1297,8 @@ class LibraryInspector:
         invalid_fields = sorted(set(fields) - ALLOWED_METADATA_PATCH_FIELDS)
         if invalid_fields:
             return _metadata_patch_error(index=index, file_path=file_path, code="unsupported_fields", detail=",".join(invalid_fields))
+        if "release_date" in fields and not valid_release_date(fields["release_date"], allow_empty=True):
+            return _metadata_patch_error(index=index, file_path=file_path, code="invalid_release_date", detail="Use YYYY, YYYY-MM, YYYY-MM-DD, or an empty string")
         try:
             resolved = self._resolve(file_path)
         except ValueError:
@@ -1294,6 +1319,8 @@ class LibraryInspector:
                 "error_type": "missing_file",
             }
         current_metadata = before.get("metadata") or {}
+        if "release_date" in fields and not before.get("date_tags", {}).get("release_date", {}).get("writable"):
+            return _metadata_patch_error(index=index, file_path=file_path, code="unsupported_release_date_format", detail="Only FLAC and existing ID3v2.4 MP3 support release_date")
         normalized_fields = _normalize_patch_fields(fields)
         changes = _metadata_patch_changes(file_path=file_path, before=current_metadata, target=normalized_fields)
         if not apply:
@@ -1310,7 +1337,22 @@ class LibraryInspector:
                 "warnings": warnings,
             }
         try:
-            _write_metadata_fields(resolved, normalized_fields)
+            if "release_date" in normalized_fields:
+                # Verify a same-filesystem copy before replacing the library entry.
+                with tempfile.TemporaryDirectory(prefix=".musicops-tags-", dir=resolved.parent) as directory:
+                    copy = Path(directory) / resolved.name
+                    shutil.copy2(resolved, copy)
+                    if os.name == "posix":
+                        original, staged = resolved.stat(), copy.stat()
+                        if (original.st_uid, original.st_gid) != (staged.st_uid, staged.st_gid):
+                            os.chown(copy, original.st_uid, original.st_gid)
+                    _write_metadata_fields(copy, normalized_fields)
+                    after = LibraryInspector(copy.parent).evidence_for_file(copy.name)
+                    if not after.get("ok") or not _metadata_patch_verified(after.get("metadata") or {}, normalized_fields):
+                        raise ValueError("metadata_readback_mismatch")
+                    os.replace(copy, resolved)
+            else:
+                _write_metadata_fields(resolved, normalized_fields)
         except Exception as exc:
             return {
                 "ok": False,
@@ -1822,6 +1864,14 @@ def _write_mp3_metadata(path: Path, fields: dict[str, str]) -> None:
     for field, (frame_type, frame_id) in scalar_frames.items():
         if field in fields:
             audio.tags.add(make_frame(frame_type, frame_id, fields[field]))
+    if "release_date" in fields:
+        if getattr(audio.tags, "version", ())[:2] != (2, 4):
+            raise ValueError("release_date_requires_id3v24")
+        frame_id = DATE_TAGS["mp3"]["release_date"]
+        if fields["release_date"]:
+            audio.tags.add(make_frame(TDRL, frame_id, fields["release_date"]))
+        else:
+            audio.tags.delall(frame_id)
     track_pair = _position_pair(fields, "track_number", "track_total")
     if track_pair is not None:
         audio.tags.add(make_frame(TRCK, "TRCK", track_pair))
@@ -1851,6 +1901,12 @@ def _write_flac_metadata(path: Path, fields: dict[str, str]) -> None:
             audio[tag_key] = fields[field]
             if field == "album_artist":
                 audio["album_artist"] = fields[field]
+    if "release_date" in fields:
+        tag_key = DATE_TAGS["flac"]["release_date"].lower()
+        if fields["release_date"]:
+            audio[tag_key] = fields["release_date"]
+        elif tag_key in audio:
+            del audio[tag_key]
     audio.save()
 
 

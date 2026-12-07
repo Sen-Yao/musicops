@@ -142,13 +142,7 @@ class NavidromeClient:
             album_id = song["albumId"]
             if album_id not in groups:
                 groups[album_id] = self.album_identity_by_id(album_id)
-        try:
-            root = ET.fromstring(self._request_text("getScanStatus.view"))
-            scan = root.find(f".//{SUBSONIC_NS}scanStatus")
-            scan_value = scan.get("scanning") if root.get("status") == "ok" and scan is not None else None
-            scanning = {"true": True, "false": False}.get(scan_value)
-        except Exception:
-            scanning = None
+        scanning = self.scan_in_progress()
         complete = not unavailable and len(songs) >= 2 and all(group["status"] == "observed" for group in groups.values())
         differences = []
         for field in ("album", "album_artist", "album_artist_id", "musicbrainz_album_id", "album_version", "release_date"):
@@ -167,12 +161,21 @@ class NavidromeClient:
             "scan_in_progress": scanning,
             "songs": songs, "groups": list(groups.values()), "unavailable": unavailable,
             "split_observed": split,
-            "same_group_observed": complete and not split and bool(groups),
+            "same_group_observed": complete and not split and bool(groups) and scanning is False,
             "group_field_differences": differences,
             "possible_grouping_fields": ["musicbrainz_album_id", "album_artist_id", "album", "album_version", "release_date"],
             "grouping_configuration_verified": False,
             "release_identity_authority": "index_observation_only",
         }
+
+    def scan_in_progress(self) -> bool | None:
+        try:
+            root = ET.fromstring(self._request_text("getScanStatus.view"))
+            scan = root.find(f".//{SUBSONIC_NS}scanStatus")
+            value = scan.get("scanning") if root.get("status") == "ok" and scan is not None else None
+            return {"true": True, "false": False}.get(value)
+        except Exception:
+            return None
 
     def review_cover_evidence(self, title: str, artist: str, count: int = 5) -> dict[str, Any]:
         query = f"{title or ''} {artist or ''}".strip()
