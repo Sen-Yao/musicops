@@ -239,7 +239,7 @@ def _app(tmp_path: Path, *, cover: bool = True, library_type=LibraryInspector, n
     return app, library_root, provider, navidrome
 
 
-def _seed_download(app, *, explicit: bool, candidate_artist: str = "Future") -> str:
+def _seed_download(app, *, explicit: bool, candidate_artist: str = "Future", quality: str = "SQ") -> str:
     path = app.state.action_context.temporary_dir / ("source-explicit.flac" if explicit else "source.flac")
     _audio_fixture(path)
     operation, _ = app.state.store.create_operation(action="download.fetch", input={}, request_id=f"seed-download-{explicit}")
@@ -257,8 +257,8 @@ def _seed_download(app, *, explicit: bool, candidate_artist: str = "Future") -> 
                 "title": "Canonical Song (Explicit)" if explicit else "Canonical Song",
                 "artist": candidate_artist,
             },
-            "vmomo_quality": "SQ",
-            "quality_selection": {"requested": "SQ", "selected": "SQ"},
+            "vmomo_quality": quality,
+            "quality_selection": {"requested": quality, "selected": quality},
             "provider_labels": ["Explicit"] if explicit else [],
         },
     )
@@ -412,8 +412,8 @@ def _translated_lyrics(app) -> dict:
     }
 
 
-def _prepare_unavailable_explicit(client, app, provider: MetadataProvider, *, suffix: str):
-    source_id = _seed_download(app, explicit=True)
+def _prepare_unavailable_explicit(client, app, provider: MetadataProvider, *, suffix: str, quality: str = "SQ"):
+    source_id = _seed_download(app, explicit=True, quality=quality)
     metadata_operation_id = _metadata_fetch(client, provider)
     search_operation, _ = app.state.store.create_operation(
         action="lyrics.search",
@@ -449,11 +449,14 @@ def _prepare_unavailable_explicit(client, app, provider: MetadataProvider, *, su
     return operation["result"]["staged_file"]
 
 
-def test_personal_auto_normalized_import_publishes_exact_bytes_without_approval(tmp_path):
+@pytest.mark.parametrize("quality", ["default", "HQ", "SQ", "Hi-Res"])
+def test_personal_auto_normalized_import_publishes_exact_bytes_without_approval(tmp_path, quality):
     app, library_root, provider, navidrome = _app(tmp_path, cover=False, mutation_mode="personal_auto")
     with TestClient(app) as client:
-        staged = _prepare_unavailable_explicit(client, app, provider, suffix="auto")
+        staged = _prepare_unavailable_explicit(client, app, provider, suffix="auto", quality=quality)
         record = app.state.store.get_temporary_file(staged["temporary_file_id"])
+        assert record.metadata["vmomo_quality"] == quality
+        assert record.metadata["quality_selection"]["selected"] == quality
         payload = {"staged_file_id": record.id, "target_file_path": "Canonical Song - Future.flac", "manifest_sha256": provider.digest}
         response = submit(client, "library.import", payload, "auto-normalized-import")
         assert response.status_code == 202, response.text

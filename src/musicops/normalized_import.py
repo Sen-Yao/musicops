@@ -8,9 +8,9 @@ import re
 import shutil
 import subprocess
 import time
-from typing import Any
+from typing import Any, get_args
 
-from musicops.actions import ActionContext, ActionFailure, StagedLyricsInput
+from musicops.actions import ActionContext, ActionFailure, StagedLyricsInput, VmomoQuality
 from musicops.identity import compare_track_identities, identity_compatible as _identity_compatible
 from musicops.library import LibraryInspector
 from musicops.agent_translation import assemble_bilingual_lrc, validate_canonical_sha256
@@ -377,8 +377,20 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
 
     requested_quality = str((source.metadata or {}).get("vmomo_quality") or "")
     selected_quality = str(((source.metadata or {}).get("quality_selection") or {}).get("selected") or "")
-    if requested_quality not in {"default", "HQ", "SQ"} or selected_quality != requested_quality:
+    if requested_quality not in get_args(VmomoQuality) or selected_quality != requested_quality:
         raise ActionFailure("download_quality_evidence_invalid")
+
+    # Current normalized downloads bind the canonical source at acquisition.
+    # Legacy records without these fields retain their existing verification path.
+    expected_binding = {
+        "metadata_operation_id": model.metadata_operation_id,
+        "manifest_sha256": model.manifest_sha256.lower(),
+        "provider_track_id": model.provider_track_id,
+    }
+    for field, expected_value in expected_binding.items():
+        actual_value = (source.metadata or {}).get(field)
+        if actual_value and actual_value != expected_value:
+            raise ActionFailure("download_manifest_binding_mismatch", detail={"field": field})
 
     lyrics, lyrics_audit = _lyrics_for_staging(
         context,
