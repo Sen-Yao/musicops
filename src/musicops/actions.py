@@ -209,6 +209,12 @@ class LibraryReadInput(ActionInput):
     )
 
 
+class SearchResultSource(ActionInput):
+    operation_id: str = Field(min_length=1, max_length=200, description="Succeeded library.search or navidrome.search Operation.")
+    include_members: list[str] | None = Field(default=None, min_length=1, max_length=100, description="Select returned file paths or Navidrome song IDs. Omit to use the whole returned set.")
+    exclude_members: list[str] = Field(default_factory=list, max_length=100, description="Exclude explicit returned file paths or song IDs.")
+
+
 class AlbumDiagnoseInput(ActionInput):
     album: str = Field(min_length=1, max_length=500)
     artist: str = Field(default="", max_length=500)
@@ -216,9 +222,15 @@ class AlbumDiagnoseInput(ActionInput):
     candidate_paths: list[str] = Field(default_factory=list, max_length=500)
     index_song_ids: list[str] | None = Field(default=None, min_length=2, max_length=20, description="Optional selected Navidrome song IDs; compare actual album IDs and reported grouping fields. Supply candidate_paths to bound the local diagnosis.")
     max_scanned: int = Field(default=50000, ge=1, le=100000)
+    candidate_source: SearchResultSource | None = None
+    metadata_operation_id: str | None = Field(default=None, min_length=1, max_length=200, description="Succeeded metadata.fetch manifest supplying canonical tracks for the requested album.")
 
     @model_validator(mode="after")
     def validate_index_scope(self) -> "AlbumDiagnoseInput":
+        if self.candidate_source is not None and (self.candidate_paths or self.index_song_ids is not None):
+            raise ValueError("candidate_source_is_exclusive")
+        if self.metadata_operation_id is not None and self.canonical_tracks:
+            raise ValueError("canonical_tracks_and_metadata_operation_id_are_exclusive")
         if self.index_song_ids is not None and (not self.candidate_paths or len(set(self.index_song_ids)) < 2 or any(not value.strip() or len(value) > 500 for value in self.index_song_ids)):
             raise ValueError("index_group_diagnosis_requires_candidate_paths_and_distinct_song_ids")
         return self
@@ -467,16 +479,31 @@ class TemporaryInput(ActionInput):
     temporary_file_id: str = Field(min_length=1, max_length=200)
 
 
+MetadataSourceField = Literal["title", "artist", "album", "album_artist", "date", "track_number",
+                              "track_total", "disc_number", "disc_total"]
+
+
+class MetadataTrackSource(ActionInput):
+    operation_id: str = Field(min_length=1, max_length=200, description="Succeeded metadata.fetch Operation.")
+    provider_track_id: str = Field(min_length=1, max_length=200)
+    fields: list[MetadataSourceField] = Field(min_length=1, max_length=9, description="Only copy these fields from the selected track.")
+
+
 class MetadataPatchItem(ActionInput):
     file_path: str = Field(min_length=1, max_length=2000)
     fields: dict[str, Any] = Field(
-        min_length=1, max_length=20,
+        default_factory=dict, max_length=20,
         description=("Supported fields: title, artist, album, album_artist, date, release_date, "
                      "track_number, track_total, disc_number, disc_total. " + RELEASE_DATE_DESCRIPTION),
     )
+    metadata_source: MetadataTrackSource | None = None
 
     @model_validator(mode="after")
     def validate_release_date(self) -> "MetadataPatchItem":
+        if not self.fields and self.metadata_source is None:
+            raise ValueError("metadata_fields_or_source_required")
+        if self.metadata_source and self.fields.keys() & set(self.metadata_source.fields):
+            raise ValueError("metadata_source_fields_overlap_literal_fields")
         if "release_date" in self.fields and not valid_release_date(self.fields["release_date"], allow_empty=True):
             raise ValueError("invalid_release_date: " + RELEASE_DATE_DESCRIPTION)
         return self
@@ -484,6 +511,19 @@ class MetadataPatchItem(ActionInput):
 
 class UpdateMetadataInput(ActionInput):
     patches: list[MetadataPatchItem] = Field(min_length=1, max_length=500)
+
+
+class FileLyricsSource(ActionInput):
+    type: Literal["library_file"]
+    file_path: str = Field(min_length=1, max_length=2000)
+    tag: str | None = Field(default=None, min_length=1, max_length=500, description="Select an exact library.read lyrics.choices tag when multiple texts exist.")
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+
+
+class OperationLyricsSource(ActionInput):
+    type: Literal["lyrics_fetch"]
+    operation_id: str = Field(min_length=1, max_length=200)
+    variant: Literal["canonical", "translated"]
 
 
 class LyricsUpdateItem(ActionInput):
@@ -494,15 +534,16 @@ class LyricsUpdateItem(ActionInput):
     source_sha256: str = Field(default="", pattern=r"^$|^[0-9a-fA-F]{64}$", description="Only for translated status: canonical source lyric SHA-256. Omit for original.")
     translated_lines: list[str] = Field(default_factory=list, max_length=5000, description="Only for translated status; match the bound source lines.")
     evidence_operation_ids: list[str] = Field(default_factory=list, max_length=20)
+    lyrics_source: FileLyricsSource | OperationLyricsSource | None = Field(default=None, discriminator="type")
 
     @model_validator(mode="after")
     def validate_payload(self) -> "LyricsUpdateItem":
         agent_payload = bool(self.source_operation_id or self.source_sha256 or self.translated_lines or self.evidence_operation_ids)
-        if bool(self.lyrics) == agent_payload:
+        if sum((bool(self.lyrics), agent_payload, self.lyrics_source is not None)) != 1:
             raise ValueError("lyrics_update_payload_must_be_exactly_one_mode")
         if agent_payload and (not self.source_operation_id or not self.source_sha256):
             raise ValueError("lyrics_source_binding_required")
-        if agent_payload and self.lyrics_sha256:
+        if (agent_payload or self.lyrics_source is not None) and self.lyrics_sha256:
             raise ValueError("lyrics_hash_not_allowed_with_agent_payload")
         if self.lyrics_sha256 and hashlib.sha256(self.lyrics.encode("utf-8")).hexdigest() != self.lyrics_sha256.lower():
             raise ValueError("lyrics_sha256_mismatch")
@@ -515,14 +556,34 @@ class UpdateLyricsInput(ActionInput):
     items: list[LyricsUpdateItem] = Field(min_length=1, max_length=500)
 
 
+class FileCoverSource(ActionInput):
+    type: Literal["library_file"]
+    file_path: str = Field(min_length=1, max_length=2000)
+    cover_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$", description="Required when the source has more than one distinct cover. See library.read cover.choices.")
+
+
+class OperationCoverSource(ActionInput):
+    type: Literal["metadata_fetch"]
+    operation_id: str = Field(min_length=1, max_length=200)
+
+
 class CoverUpdateItem(ActionInput):
     file_path: str = Field(min_length=1, max_length=2000)
-    cover_base64: str = Field(min_length=1, max_length=20_000_000)
-    media_type: Literal["image/jpeg", "image/png"]
-    cover_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    cover_base64: str | None = Field(default=None, min_length=1, max_length=20_000_000)
+    media_type: Literal["image/jpeg", "image/png"] | None = None
+    cover_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    cover_source: FileCoverSource | OperationCoverSource | None = Field(default=None, discriminator="type")
 
     @model_validator(mode="after")
     def validate_cover(self) -> "CoverUpdateItem":
+        supplied = (self.cover_base64, self.media_type, self.cover_sha256)
+        if self.cover_source is not None:
+            if any(supplied):
+                raise ValueError("cover_source_is_exclusive")
+            return self
+        if not all(supplied):
+            raise ValueError("cover_source_or_inline_cover_required")
+        assert self.cover_base64 is not None and self.cover_sha256 is not None
         try:
             data = base64.b64decode(self.cover_base64, validate=True)
         except Exception as exc:
@@ -653,7 +714,13 @@ def _library_resource(model: BaseModel, mode: str) -> list[tuple[str, str]]:
             target = str(getattr(item, "target_file_path", "") or "")
             if target:
                 paths.append(target)
-    return [(mode, f"library:{path}") for path in sorted(set(paths)) if path]
+    resources = [(mode, f"library:{path}") for path in sorted(set(paths)) if path]
+    for item in getattr(model, "items", []):
+        source = getattr(item, "cover_source", None) or getattr(item, "lyrics_source", None)
+        if source and source.type == "library_file":
+            resources.append(("read", f"library:{source.file_path}"))
+    writes = {key for lock_mode, key in resources if lock_mode == "write"}
+    return sorted({(lock_mode, key) for lock_mode, key in resources if lock_mode == "write" or key not in writes})
 
 
 def _audio_resource(model: BaseModel) -> list[tuple[str, str]]:
@@ -742,20 +809,59 @@ def _library_read(context: ActionContext, _operation: OperationRecord, model: Li
 
 
 def _album_diagnose(context: ActionContext, _operation: OperationRecord, model: AlbumDiagnoseInput) -> ActionResult:
-    result = _require_ok(context.library_inspector.diagnose_album(**model.model_dump(exclude={"index_song_ids"})), "album_diagnose_failed")
+    from musicops.identity import identity_key
+    from musicops.resource_refs import diagnose_search_collection, release_manifest
+
+    params = model.model_dump(exclude={"index_song_ids", "candidate_source", "metadata_operation_id"})
+    params["candidate_paths"] = model.candidate_paths or None
+    manifest_source = None
+    if model.metadata_operation_id:
+        manifest, digest = release_manifest(context, model.metadata_operation_id)
+        if identity_key(manifest.get("album")) != identity_key(model.album) or (
+            model.artist and identity_key(manifest.get("album_artist")) != identity_key(model.artist)
+        ):
+            raise ActionFailure("resource_metadata_album_mismatch", detail={"operation_id": model.metadata_operation_id})
+        params["canonical_tracks"] = manifest["tracks"]
+        manifest_source = {"operation_id": model.metadata_operation_id, "manifest_sha256": digest}
+    collection, songs = None, []
+    if model.candidate_source:
+        verified, collection, songs = diagnose_search_collection(context, model.candidate_source, max_scanned=model.max_scanned)
+        params["candidate_paths"] = list(verified)
+        params["candidate_evidence"] = verified
+    result = _require_ok(context.library_inspector.diagnose_album(**params), "album_diagnose_failed")
+    if manifest_source:
+        result["canonical_source"] = manifest_source
+    if collection:
+        result["candidate_collection"] = collection
+        result["candidate_scope"] = collection["album_scope"]
+        result["missing_tracks_scope"] = "verified_selected_files_only"
+        result["partial"] = result["partial"] or not collection["selected_members_resolved"] or (
+            collection["search_partial"] or collection["limit_reached"] or collection["subset_selected"]
+        )
+    groups = None
+    navidrome = context.navidrome_client
     if model.index_song_ids is not None:
-        if context.navidrome_client.configured():
-            result["index_group_evidence"] = context.navidrome_client.selected_album_group_evidence(model.index_song_ids)
-            if any(row["field"] == "release_date" for row in result["index_group_evidence"]["group_field_differences"]):
-                result["release_date_mapping"] = {
-                    "index_source": "navidrome_getAlbum",
-                    "file_source": "local_tracks[].date_tags.release_date",
-                    "patch_action": "library.update_metadata",
-                    "patch_field": "release_date",
-                    "description": RELEASE_DATE_DESCRIPTION,
-                }
-        else:
-            result["index_group_evidence"] = {"observation_status": "inconclusive", "reason": "navidrome_not_configured"}
+        groups = navidrome.selected_album_group_evidence(model.index_song_ids) if navidrome.configured() else {
+            "observation_status": "inconclusive", "reason": "navidrome_not_configured",
+        }
+    elif collection and collection["action"] == "navidrome.search" and navidrome.configured():
+        seen = {song["id"] for song in songs}
+        unavailable = [
+            {"song_id": row["member"], "status": row["status"]}
+            for row in collection["unresolved_members"]
+            if row.get("member") and row["member"] not in seen
+        ]
+        groups = navidrome.observed_album_group_evidence(songs, unavailable)
+    if groups is not None:
+        result["index_group_evidence"] = groups
+        if any(row["field"] == "release_date" for row in groups.get("group_field_differences", [])):
+            result["release_date_mapping"] = {
+                "index_source": "navidrome_getAlbum",
+                "file_source": "local_tracks[].date_tags.release_date",
+                "patch_action": "library.update_metadata",
+                "patch_field": "release_date",
+                "description": RELEASE_DATE_DESCRIPTION,
+            }
     return ActionResult(result)
 
 
@@ -1520,6 +1626,26 @@ def _finish_batch(context: ActionContext, results: list[dict[str, Any]]) -> Acti
     })
 
 
+def _resolved_update_lyrics(context: ActionContext, item: LyricsUpdateItem) -> tuple[str, str, dict[str, Any] | None]:
+    from musicops.normalized_import import lyrics_for_existing_update
+    from musicops.resource_refs import lyrics_resource
+
+    if item.lyrics_source is None:
+        text, digest = lyrics_for_existing_update(context, item)
+        return text, digest, None
+    text, source = lyrics_resource(context, item)
+    return text, source["sha256"], source
+
+
+def _resource_failure(index: int, file_path: str, exc: ActionFailure) -> dict[str, Any]:
+    return {"ok": False, "index": index, "file_path": file_path, "error": exc.code, "resource_error": exc.to_dict()}
+
+
+def _check_bound_source(resolved: dict[str, Any] | None, preview_item: dict[str, Any]) -> None:
+    if resolved != preview_item.get("resource_source"):
+        raise ActionFailure("resource_source_changed")
+
+
 def _update_metadata(context: ActionContext, operation: OperationRecord, model: UpdateMetadataInput) -> ActionResult:
     preview = _approval_for(context, operation)
     results = []
@@ -1528,15 +1654,25 @@ def _update_metadata(context: ActionContext, operation: OperationRecord, model: 
         if not _snapshot_matches(context, expected, patch.file_path):
             results.append({"ok": False, "index": index, "file_path": patch.file_path, "error": "stale_approval"})
             continue
-        result = context.library_inspector.metadata_patch(patches=[patch.model_dump()], apply=True)
+        fields, source = patch.fields, None
+        if patch.metadata_source:
+            from musicops.resource_refs import metadata_resource
+
+            try:
+                fields, source = metadata_resource(context, patch)
+                _check_bound_source(source, _preview_item(preview, index))
+                if fields != _preview_item(preview, index)["target"]["metadata"]:
+                    raise ActionFailure("resource_source_changed")
+            except ActionFailure as exc:
+                results.append(_resource_failure(index, patch.file_path, exc))
+                continue
+        result = context.library_inspector.metadata_patch(patches=[{"file_path": patch.file_path, "fields": fields}], apply=True)
         row = (result.get("results") or [result])[0]
-        results.append({"index": index, **row})
+        results.append({"index": index, **row, **({"resource_source": source} if source else {})})
     return _finish_batch(context, results)
 
 
 def _update_lyrics(context: ActionContext, operation: OperationRecord, model: UpdateLyricsInput) -> ActionResult:
-    from musicops.normalized_import import lyrics_for_existing_update
-
     preview = _approval_for(context, operation)
     results = []
     for index, item in enumerate(model.items):
@@ -1544,8 +1680,17 @@ def _update_lyrics(context: ActionContext, operation: OperationRecord, model: Up
         if not _snapshot_matches(context, expected, item.file_path):
             results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"})
             continue
-        lyrics, lyrics_sha256 = lyrics_for_existing_update(context, item)
-        expected_sha256 = str((_preview_item(preview, index).get("target") or {}).get("lyrics_sha256") or "")
+        row_preview = _preview_item(preview, index)
+        if item.lyrics_source:
+            try:
+                lyrics, lyrics_sha256, source = _resolved_update_lyrics(context, item)
+                _check_bound_source(source, row_preview)
+            except ActionFailure as exc:
+                results.append(_resource_failure(index, item.file_path, exc))
+                continue
+        else:
+            lyrics, lyrics_sha256, source = _resolved_update_lyrics(context, item)
+        expected_sha256 = str((row_preview.get("target") or {}).get("lyrics_sha256") or "")
         if not expected_sha256 or lyrics_sha256 != expected_sha256:
             results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_lyrics_payload"})
             continue
@@ -1555,9 +1700,12 @@ def _update_lyrics(context: ActionContext, operation: OperationRecord, model: Up
             lyrics_sha256=lyrics_sha256,
             reason="approved_musicops_operation",
             apply=True,
+            **({"verify_exact": True} if source else {}),
         )
         if MASK_PATTERN.search(lyrics):
             row.setdefault("warnings", []).append({"code": "lyrics_masks_preserved"})
+        if source:
+            row["resource_source"] = source
         results.append({"index": index, **row})
     return _finish_batch(context, results)
 
@@ -1570,18 +1718,31 @@ def _update_cover(context: ActionContext, operation: OperationRecord, model: Upd
         if not _snapshot_matches(context, expected, item.file_path):
             results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "stale_approval"})
             continue
-        try:
-            cover_data = base64.b64decode(item.cover_base64, validate=True)
-        except Exception:
-            results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "invalid_cover_base64"})
-            continue
+        source = None
+        if item.cover_source:
+            from musicops.resource_refs import cover_resource
+
+            try:
+                cover_data, media_type, source = cover_resource(context, item)
+                _check_bound_source(source, _preview_item(preview, index))
+                digest = source["sha256"]
+            except ActionFailure as exc:
+                results.append(_resource_failure(index, item.file_path, exc))
+                continue
+        else:
+            try:
+                cover_data = base64.b64decode(item.cover_base64, validate=True)
+            except (ValueError, TypeError):
+                results.append({"ok": False, "index": index, "file_path": item.file_path, "error": "invalid_cover_base64"})
+                continue
+            media_type, digest = item.media_type, item.cover_sha256
         row = context.library_inspector.cover_write(
             file_path=item.file_path,
             cover_data=cover_data,
-            media_type=item.media_type,
-            cover_sha256=item.cover_sha256,
+            media_type=media_type,
+            cover_sha256=digest,
         )
-        results.append({"index": index, **row})
+        results.append({"index": index, **row, **({"resource_source": source} if source else {})})
     return _finish_batch(context, results)
 
 
@@ -1650,18 +1811,26 @@ def build_mutation_preview(context: ActionContext, model: BaseModel, *, action: 
     if action == "library.update_metadata":
         for item in getattr(model, "patches"):
             before = context.library_inspector.file_snapshot(item.file_path)
-            rows.append({"file_path": item.file_path, "before": before, "target": {"metadata": item.fields}})
-    elif action == "library.update_lyrics":
-        from musicops.normalized_import import lyrics_for_existing_update
+            fields, source = item.fields, None
+            if item.metadata_source:
+                from musicops.resource_refs import metadata_resource
 
+                fields, source = metadata_resource(context, item)
+            row = {"file_path": item.file_path, "before": before, "target": {"metadata": fields}}
+            if source:
+                row["resource_source"] = source
+            rows.append(row)
+    elif action == "library.update_lyrics":
         for item in getattr(model, "items"):
-            lyrics, lyrics_sha256 = lyrics_for_existing_update(context, item)
+            lyrics, lyrics_sha256, source = _resolved_update_lyrics(context, item)
             before = context.library_inspector.file_snapshot(item.file_path)
-            current = context.library_inspector.evidence_for_file(item.file_path, include={"lyrics_text"})
-            current_text = str((current.get("lyrics") or {}).get("text") or "")
-            if current_text:
-                before.setdefault("lyrics", {})["text"] = current_text
+            if source is None:
+                current = context.library_inspector.evidence_for_file(item.file_path, include={"lyrics_text"})
+                current_text = str((current.get("lyrics") or {}).get("text") or "")
+                if current_text:
+                    before.setdefault("lyrics", {})["text"] = current_text
             rows.append({
+                **({"resource_source": source} if source else {}),
                 "file_path": item.file_path,
                 "before": before,
                 "warnings": [{"code": "lyrics_masks_preserved"}] if MASK_PATTERN.search(lyrics) else [],
@@ -1669,21 +1838,30 @@ def build_mutation_preview(context: ActionContext, model: BaseModel, *, action: 
                     "lyrics_sha256": lyrics_sha256,
                     "length": len(lyrics),
                     "line_count": len(lyrics.splitlines()),
-                    "lyrics_text": lyrics,
+                    **({} if source else {"lyrics_text": lyrics}),
                 },
             })
     elif action == "library.update_cover":
         for item in getattr(model, "items"):
             before = context.library_inspector.file_snapshot(item.file_path)
-            rows.append({
-                "file_path": item.file_path,
-                "before": before,
-                "target": {
-                    "cover_sha256": item.cover_sha256.lower(),
-                    "media_type": item.media_type,
-                    "data_uri": f"data:{item.media_type};base64,{item.cover_base64}",
-                },
-            })
+            if item.cover_source:
+                from musicops.resource_refs import cover_resource
+
+                _, media_type, source = cover_resource(context, item, validate_image=True)
+                rows.append({
+                    "file_path": item.file_path, "before": before, "resource_source": source,
+                    "target": {"cover_sha256": source["sha256"], "media_type": media_type},
+                })
+            else:
+                rows.append({
+                    "file_path": item.file_path,
+                    "before": before,
+                    "target": {
+                        "cover_sha256": item.cover_sha256.lower(),
+                        "media_type": item.media_type,
+                        "data_uri": f"data:{item.media_type};base64,{item.cover_base64}",
+                    },
+                })
     elif action == "library.move":
         for item in getattr(model, "items"):
             rows.append({
@@ -1856,7 +2034,20 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "library.album_diagnose": {
         "summary": "Compare library file metadata with the intended release and optionally inspect selected Navidrome album groups.",
-        "preconditions": ["Bound the local diagnosis with candidate_paths. Supply at least two distinct current index_song_ids for observation of actual grouping."],
+        "preconditions": [
+            "Supply candidate_paths (optionally with at least two distinct index_song_ids), or candidate_source with a succeeded library.search or navidrome.search Operation ID.",
+            "Select or exclude returned member IDs explicitly. For library.search use result file paths; for navidrome.search use result song IDs. Unverified filename candidates are excluded.",
+            "Use metadata_operation_id for canonical tracks from a matching succeeded metadata.fetch release, or supply canonical_tracks directly.",
+        ],
+        "dependencies": [
+            "Search scope, limits and unresolved members remain visible. Missing tracks are relative to verified selected files. An empty selection does not scan the library.",
+            "Current song IDs are revalidated. A missing ID stays unresolved. Virtual paths use one bounded lookup and require a unique filename, size and tag match.",
+        ],
+        "example": {
+            "input": {"album": "Example Album", "artist": "Example Artist",
+                      "candidate_source": {"operation_id": "op_example_search"}},
+            "request_id": "example-album-diagnosis-001",
+        },
         "returns": ["File metadata with date_tags, canonical differences, dry-run repair suggestions; optional index_group_evidence with observed album IDs, scan status, and unknowns. A release-date difference includes the corresponding file and patch field."],
         "side_effects": ["Read-only. The index grouping is a separate observation from release identity; no repair is applied."],
     },
@@ -1972,12 +2163,32 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "library.update_metadata": {
         "summary": "Apply explicit metadata field patches to confirmed library paths.",
-        "preconditions": ["Confirm the live file identity and use library.read date_tags for format-specific support.", RELEASE_DATE_DESCRIPTION],
+        "preconditions": [
+            "Confirm the live file identity and use library.read date_tags for format-specific support.", RELEASE_DATE_DESCRIPTION,
+            "Use fields for explicit values or metadata_source with a succeeded metadata.fetch Operation ID, a unique provider_track_id and an explicit field list. Literals may supplement distinct fields.",
+        ],
+        "dependencies": ["The selected manifest and field values are bound at submission and rechecked before execution."],
+        "example": {
+            "input": {"patches": [{"file_path": "Example Song.flac", "metadata_source": {
+                "operation_id": "op_example_metadata", "provider_track_id": "example-track", "fields": ["title", "album"],
+            }}]},
+            "request_id": "example-metadata-reference-001",
+        },
         "returns": ["Per-file mutation and file-tag read-back. Use navidrome.verify for separate index confirmation."],
     },
     "library.update_cover": {
         "summary": "Write a selected image to confirmed library paths.",
-        "preconditions": ["Supply cover_base64 without a Data URI prefix, media_type and the SHA-256 of the decoded image."],
+        "preconditions": [
+            "Supply cover_base64 without a Data URI prefix, media_type and SHA-256, or a cover_source of type library_file or metadata_fetch.",
+            "Use a distinct source file; when multiple embedded images exist, select by cover_sha256 from library.read cover.choices. Operation sources must retain the available validated JPEG/PNG.",
+        ],
+        "dependencies": ["The source SHA-256 is bound during submission and rechecked at execution. Missing, ambiguous, expired and changed sources fail explicitly."],
+        "example": {
+            "input": {"items": [{"file_path": "Example Song.flac", "cover_source": {
+                "type": "library_file", "file_path": "Example Cover Source.flac",
+            }}]},
+            "request_id": "example-cover-reference-001",
+        },
         "returns": ["Per-file cover hash and read-back verification."],
     },
     "library.delete": {
@@ -1990,6 +2201,9 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "preconditions": [
             "Obtain file_path from library.search or library.read and bind the intended text to the confirmed track identity.",
             "Do not probe this mutation with placeholder lyrics; the server derives and verifies the submitted text hash.",
+            "lyrics_source can select a distinct library_file or the canonical/translated text from a succeeded lyrics.fetch Operation. Provider translation and Agent translation are separate modes.",
+            "For multiple embedded texts choose tag or expected_sha256 from library.read lyrics.choices. Text and LRC are copied verbatim; native binary SYLT is unsupported.",
+            "The selected text hash is bound at submission. Missing, ambiguous, expired and changed sources fail explicitly.",
         ],
         "dependencies": ["Use successful library evidence or an explicit user-provided source to select each target file."],
         "returns": ["per-file write result, derived lyric hash, read-back verification, and warnings"],
@@ -1997,7 +2211,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "input": {
                 "items": [{
                     "file_path": "Example Artist/Example Album/Example Song.flac",
-                    "lyrics": "[00:01.00]Fictitious example text",
+                    "lyrics_source": {"type": "lyrics_fetch", "operation_id": "op_example_lyrics", "variant": "canonical"},
                 }]
             },
             "request_id": "example-lyrics-update-001",

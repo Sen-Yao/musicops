@@ -131,7 +131,6 @@ class NavidromeClient:
         """Compare current album IDs and available group evidence for explicitly selected index rows."""
         songs = []
         unavailable = []
-        groups = {}
         for song_id in dict.fromkeys(song_ids):
             lookup = self.song_by_id(song_id)
             song = lookup.get("song")
@@ -139,9 +138,15 @@ class NavidromeClient:
                 unavailable.append({"song_id": song_id, "status": "unconfirmed_or_missing"})
                 continue
             songs.append(song)
-            album_id = song["albumId"]
-            if album_id not in groups:
-                groups[album_id] = self.album_identity_by_id(album_id)
+        return self.observed_album_group_evidence(songs, unavailable)
+
+    def observed_album_group_evidence(
+        self, songs: list[dict[str, Any]], unavailable: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        groups = {
+            album_id: self.album_identity_by_id(album_id)
+            for album_id in dict.fromkeys(song["albumId"] for song in songs)
+        }
         scanning = self.scan_in_progress()
         complete = not unavailable and len(songs) >= 2 and all(group["status"] == "observed" for group in groups.values())
         differences = []

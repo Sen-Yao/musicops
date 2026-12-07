@@ -16,7 +16,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from musicops.actions import ActionContext, ActionFailure, build_registry, registry_digest
+from musicops.actions import (
+    ActionContext,
+    ActionFailure,
+    _check_bound_source,
+    _resolved_update_lyrics,
+    _snapshot_matches,
+    build_registry,
+    registry_digest,
+)
 from musicops.approval_renderer import render_approval_html
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
@@ -25,6 +33,7 @@ from musicops.navidrome import NavidromeClient
 from musicops.operation_types import OperationStatus
 from musicops.provenance import verify_source_manifest
 from musicops.remote_stt import run_remote_clip_stt
+from musicops.resource_refs import cover_resource
 from musicops.store import ApprovalError, MusicOpsStore, OperationRecord, RequestConflict
 from musicops.vmomo import UnconfiguredVmomoClient, VmomoClient
 
@@ -133,6 +142,23 @@ def _decode_cover_data_uri(data_uri: Any) -> bytes:
     if not separator or not prefix.startswith("data:image/") or ";base64" not in prefix:
         raise ValueError("invalid_cover_data_uri")
     return base64.b64decode(encoded, validate=True)
+
+
+def _normalized_input(action_name: str, validated: BaseModel) -> dict[str, Any]:
+    # Keep previously stored inputs identical for request_id retries.
+    normalized_input = validated.model_dump(
+        mode="json",
+        exclude_none=action_name in {
+            "library.search", "download.search", "library.album_diagnose", "library.update_cover",
+            "library.update_lyrics", "library.update_metadata",
+        },
+    )
+    if action_name == "download.fetch":
+        if normalized_input["candidate_ref"] is None:
+            del normalized_input["candidate_ref"]
+        if not normalized_input["expected_album"]:
+            del normalized_input["expected_album"]
+    return normalized_input
 
 
 def create_app(
@@ -560,15 +586,7 @@ def create_app(
                     "errors": _public_validation_errors(exc),
                 },
             )
-        # Keep previously stored inputs identical for request_id retries.
-        normalized_input = validated.model_dump(
-            mode="json", exclude_none=action.name in {"library.search", "download.search", "library.album_diagnose"},
-        )
-        if action.name == "download.fetch":
-            if normalized_input["candidate_ref"] is None:
-                del normalized_input["candidate_ref"]
-            if not normalized_input["expected_album"]:
-                del normalized_input["expected_album"]
+        normalized_input = _normalized_input(action.name, validated)
         availability, reason = action.availability(context)
         if availability == "unavailable":
             return JSONResponse(status_code=503, content={"ok": False, "detail": "action_unavailable", "reason": reason})
@@ -583,6 +601,19 @@ def create_app(
                 )
             if action.requires_approval and mutation_mode == "strict":
                 assert action.preview is not None
+                existing_approval = store.get_approval_by_request_id(request.request_id)
+                if existing_approval is not None:
+                    if (
+                        existing_approval.action != action.name
+                        or existing_approval.input != normalized_input
+                        or existing_approval.action_schema_digest != action.schema_digest()
+                        or existing_approval.action_contract_digest != action.contract_digest()
+                    ):
+                        raise RequestConflict("request_id_reused_with_different_intent")
+                    return JSONResponse(content={
+                        "ok": True, "reused": True, "approval_required": True,
+                        "approval": approval_payload(existing_approval),
+                    })
                 preview = action.preview(context, validated)
                 approval, reused = store.create_approval(
                     action=action.name,
@@ -670,7 +701,31 @@ def create_app(
             return HTMLResponse("Not found", status_code=404, headers=headers)
         try:
             approval_dict = approval_payload(approval, full=True)
+            items = (approval_dict.get("preview") or {}).get("items") or []
+            if approval.action in {"library.update_cover", "library.update_lyrics"} and any(
+                item.get("resource_source") for item in items
+            ):
+                model = registry[approval.action].input_model.model_validate(approval.input)
+                for item, preview in zip(model.items, items, strict=True):
+                    if not preview.get("resource_source"):
+                        continue
+                    if approval.action == "library.update_cover":
+                        data, media_type, source = cover_resource(context, item)
+                        _check_bound_source(source, preview)
+                        encoded = base64.b64encode(data).decode("ascii")
+                        preview["target"]["data_uri"] = f"data:{media_type};base64,{encoded}"
+                    else:
+                        lyrics, _, source = _resolved_update_lyrics(context, item)
+                        _check_bound_source(source, preview)
+                        preview["target"]["lyrics_text"] = lyrics
+                        if not _snapshot_matches(context, preview["before"], item.file_path):
+                            raise ActionFailure("stale_approval")
+                        before = context.library_inspector.evidence_for_file(item.file_path, include={"lyrics_text"})
+                        if text := (before.get("lyrics") or {}).get("text"):
+                            preview["before"].setdefault("lyrics", {})["text"] = text
             page = render_approval_html(approval_dict, cover_assets=review_cover_assets(approval_dict))
+        except ActionFailure as exc:
+            return HTMLResponse(f"Review unavailable: {exc.code}", status_code=409, headers=headers)
         except Exception:
             LOGGER.exception("approval_review_render_failed", extra={"approval_id": approval_id})
             return HTMLResponse("Review unavailable", status_code=500, headers=headers)
@@ -703,7 +758,7 @@ def create_app(
                     "errors": exc.errors(include_context=False, include_input=False),
                 },
             )
-        if validated.model_dump(mode="json") != approval.input:
+        if _normalized_input(action.name, validated) != approval.input:
             return JSONResponse(
                 status_code=409,
                 content={"ok": False, "detail": "approval_stored_input_normalization_changed"},

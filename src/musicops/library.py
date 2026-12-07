@@ -167,6 +167,54 @@ class LibraryInspector:
             "suffix": resolved.suffix.lower().lstrip("."),
         }
 
+    def embedded_cover(self, file_path: str, expected_sha256: str | None) -> tuple[bytes, str]:
+        _, audio, tags = self._embedded_resource_file(file_path)
+        warnings: list[dict[str, str]] = []
+        pictures = _cover_pictures(audio, tags, warnings=warnings)
+        if warnings:
+            raise ValueError("resource_cover_unreadable")
+        if expected_sha256:
+            pictures = [(data, mime) for data, mime in pictures if hashlib.sha256(data).hexdigest() == expected_sha256.lower()]
+        if not pictures:
+            raise ValueError("resource_cover_missing")
+        if len(pictures) != 1:
+            raise ValueError("resource_cover_ambiguous")
+        return pictures[0]
+
+    def embedded_lyrics(self, file_path: str, tag: str | None, expected_sha256: str | None) -> tuple[str, str]:
+        _, _, tags = self._embedded_resource_file(file_path)
+        alternatives = _lyrics_tag_values(tags)
+        if tag:
+            alternatives = [entry for entry in alternatives if entry[0] == tag]
+        if expected_sha256:
+            alternatives = [
+                (label, text) for label, text in alternatives
+                if text is not None and _sha256_text(text) == expected_sha256.lower()
+            ]
+            if not alternatives:
+                raise ValueError("resource_digest_mismatch")
+        if not alternatives:
+            raise ValueError("resource_lyrics_missing")
+        if any(text is None for _, text in alternatives):
+            raise ValueError("resource_lyrics_format_unsupported")
+        if len({text for _, text in alternatives}) != 1:
+            raise ValueError("resource_lyrics_ambiguous")
+        selected_tag, selected_text = alternatives[0]
+        assert selected_text is not None
+        return selected_text, selected_tag
+
+    def _embedded_resource_file(self, file_path: str) -> tuple[Path, Any, Any]:
+        path = self._resolve(file_path)
+        if not path.is_file():
+            raise ValueError("resource_file_missing")
+        try:
+            audio = MutagenFile(path) if MutagenFile else None
+        except (OSError, ValueError) as exc:
+            raise ValueError("resource_file_unreadable") from exc
+        if audio is None:
+            raise ValueError("resource_file_format_unsupported")
+        return path, audio, audio.tags or {}
+
     def search_files(
         self, query: str, limit: int = 20, max_scanned: int = 5000, *,
         include: set[str] | list[str] | tuple[str, ...] | None = None,
@@ -631,7 +679,10 @@ class LibraryInspector:
         canonical_tracks: list[dict[str, Any]] | None = None,
         candidate_paths: list[str] | None = None,
         max_scanned: int = 50000,
+        candidate_evidence: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        bounded = candidate_paths is not None
+        cached_evidence = candidate_evidence or {}
         album_norm = (album or "").strip().casefold()
         artist_norm = (artist or "").strip().casefold()
         if not album_norm:
@@ -642,11 +693,12 @@ class LibraryInspector:
         warnings: list[dict[str, str]] = []
         scanned_count = 0
         partial = False
+        canonical = _normalize_canonical_tracks(canonical_tracks or [])
         if self.library_root.exists():
             path_iterable: list[Path] | Any
-            if candidate_paths:
+            if bounded:
                 path_iterable = []
-                for candidate_path in candidate_paths:
+                for candidate_path in candidate_paths or []:
                     try:
                         path_iterable.append(self._resolve(candidate_path))
                     except ValueError as exc:
@@ -660,7 +712,7 @@ class LibraryInspector:
                 path_iterable = self.library_root.rglob("*")
             for path in path_iterable:
                 if not path.is_file():
-                    if candidate_paths:
+                    if bounded:
                         rel = _relative_or_name(path, self.library_root)
                         candidate_evaluations.append({
                             "file_path": rel,
@@ -670,7 +722,7 @@ class LibraryInspector:
                     continue
                 suffix = path.suffix.lower().lstrip(".")
                 if suffix not in {"mp3", "flac", "m4a", "aac", "ogg", "opus"}:
-                    if candidate_paths:
+                    if bounded:
                         rel = _relative_or_name(path, self.library_root)
                         candidate_evaluations.append({
                             "file_path": rel,
@@ -685,20 +737,22 @@ class LibraryInspector:
                     warnings.append({"code": "scan_budget_exhausted", "detail": f"stopped after scanning {bounded_max_scanned} audio files"})
                     break
                 rel = path.relative_to(self.library_root).as_posix()
-                evidence = self.evidence_for_file(rel, include={"metadata", "audio"})
+                evidence = cached_evidence.get(rel)
+                if evidence is None:
+                    evidence = self.evidence_for_file(rel, include={"metadata", "audio"})
                 metadata = evidence.get("metadata") or {}
                 album_matches = (metadata.get("album") or "").strip().casefold() == album_norm
                 artist_matches = True
                 if artist_norm:
                     artist_blob = " ".join(str(metadata.get(key) or "") for key in ("artist", "album_artist")).casefold()
                     artist_matches = artist_norm in artist_blob
-                if candidate_paths:
+                if bounded:
                     candidate_evaluations.append(_classify_album_candidate(
                         file_path=rel,
                         metadata=metadata,
                         album_matches=album_matches,
                         artist_matches=artist_matches,
-                        canonical_tracks=_normalize_canonical_tracks(canonical_tracks or []),
+                        canonical_tracks=canonical,
                     ))
                 if not album_matches:
                     continue
@@ -711,7 +765,6 @@ class LibraryInspector:
                     "date_tags": evidence.get("date_tags", {}),
                     "warnings": evidence.get("warnings") or [],
                 })
-        canonical = _normalize_canonical_tracks(canonical_tracks or [])
         missing_tracks = _missing_canonical_tracks(canonical, local_tracks)
         repair_plan = _album_repair_plan(local_tracks, canonical, album=album, artist=artist)
         return {
@@ -781,6 +834,12 @@ class LibraryInspector:
         warnings: list[dict[str, str]] = []
         audio_format = resolved.suffix.lower().lstrip(".")
         metadata = _extract_metadata(tags, audio_format=audio_format, warnings=warnings) if "metadata" in requested else {}
+        identity_artists = []
+        if "identity_artists" in requested:
+            artist_tag = {"mp3": "TPE1", "m4a": "\xa9ART", "mp4": "\xa9ART"}.get(audio_format, "artist")
+            raw_artist = _tag_value(tags, artist_tag, warnings=warnings, field="artist")
+            values = getattr(raw_artist, "text", raw_artist)
+            identity_artists = [_stringify(value) for value in (values if isinstance(values, (list, tuple)) else [values]) if value]
         date_tags = {}
         if "metadata" in requested and audio_format in DATE_TAGS:
             for field, tag in DATE_TAGS[audio_format].items():
@@ -823,11 +882,23 @@ class LibraryInspector:
         }
         if "lyrics_text" in requested and lyrics_text:
             lyrics_info["text"] = lyrics_text
+        if wants_lyrics:
+            try:
+                choices = _lyrics_tag_values(tags)
+            except Exception as exc:
+                _warn(warnings, code="lyrics_choices_read_failed", detail=exc.__class__.__name__)
+                choices = []
+            lyrics_info["choices"] = [
+                {"tag": tag, "sha256": _sha256_text(text) if text is not None else None,
+                 "format": lyrics_text_format(text) if text is not None else "unsupported"}
+                for tag, text in choices
+            ]
 
         return {
             **base,
             "metadata": metadata,
             **({"date_tags": date_tags} if date_tags else {}),
+            **({"identity_artists": identity_artists} if identity_artists else {}),
             "lyrics": lyrics_info,
             "cover": cover_info,
             "audio_type": audio.__class__.__name__,
@@ -1159,6 +1230,7 @@ class LibraryInspector:
         lyrics_sha256: str,
         reason: str = "",
         apply: bool = True,
+        verify_exact: bool = False,
     ) -> dict[str, Any]:
         warnings: list[dict[str, str]] = []
         file_path = str(file_path or "").strip()
@@ -1236,6 +1308,13 @@ class LibraryInspector:
         after_lyrics = after_full.get("lyrics") or {}
         text = str(after_lyrics.get("text") or "")
         tag_verified = bool(after_full.get("exists") and text == lyrics)
+        if verify_exact and after_full.get("exists"):
+            try:
+                tag = {"mp3": "USLT::eng", "m4a": "\xa9lyr", "mp4": "\xa9lyr"}.get(resolved.suffix.lower()[1:], "lyrics")
+                _, _, tags = self._embedded_resource_file(file_path)
+                tag_verified = (tag, lyrics) in _lyrics_tag_values(tags)
+            except Exception:
+                tag_verified = False
         after = _evidence_without_lyrics_text(after_full)
         if not tag_verified:
             warnings.append({"code": "lyrics_readback_mismatch", "detail": file_path})
@@ -1483,6 +1562,24 @@ def _extract_lyrics(tags: Any, *, warnings: list[dict[str, str]]) -> tuple[str, 
             if text:
                 return text, key_text
     return "", ""
+
+
+def lyrics_text_format(text: str) -> str:
+    return "lrc" if any(_TIMESTAMP_RE.match(line) for line in text.splitlines()) else "plain"
+
+
+def _lyrics_tag_values(tags: Any) -> list[tuple[str, str | None]]:
+    values = []
+    for key in tags.keys():
+        label = str(key)
+        if label.startswith("SYLT:"):
+            values.append((label, None))
+        elif label.startswith("USLT:") or label.lower() in {"lyrics", "unsyncedlyrics", "\xa9lyr"}:
+            value = getattr(tags[key], "text", tags[key])
+            for text in value if isinstance(value, (list, tuple)) else [value]:
+                if isinstance(text, str) and text.strip():
+                    values.append((label, text))
+    return values
 
 
 def _safe_int(value: Any) -> int | None:
@@ -2138,13 +2235,12 @@ def _image_mime_from_bytes(data: bytes) -> str:
     return ""
 
 
-def _extract_cover(
+def _cover_pictures(
     audio: Any,
     tags: Any,
     *,
     warnings: list[dict[str, str]],
-    include_data: bool = False,
-) -> dict[str, Any]:
+) -> list[tuple[bytes, str]]:
     pictures: list[tuple[bytes, str]] = []
     seen: set[str] = set()
 
@@ -2204,7 +2300,19 @@ def _extract_cover(
             _warn(warnings, code="cover_tag_read_failed", detail=f"{key_text}:{exc.__class__.__name__}:{exc}")
             continue
         add_picture(value, source=key_text, allow_base64=key_text.lower() == "metadata_block_picture")
+    return pictures
+
+
+def _extract_cover(
+    audio: Any, tags: Any, *, warnings: list[dict[str, str]], include_data: bool = False,
+) -> dict[str, Any]:
+    pictures = _cover_pictures(audio, tags, warnings=warnings)
     info: dict[str, Any] = {"present": bool(pictures), "count": len(pictures)}
+    if len(pictures) > 1:
+        info["choices"] = [
+            {"sha256": hashlib.sha256(data).hexdigest(), "mime": mime, "size": len(data)}
+            for data, mime in pictures
+        ]
     if pictures:
         data, mime = pictures[0]
         info.update({"mime": mime, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})

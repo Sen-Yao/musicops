@@ -409,6 +409,11 @@ class MusicOpsStore:
             row = con.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
         return self._approval_from_row(row) if row else None
 
+    def get_approval_by_request_id(self, request_id: str) -> ApprovalRecord | None:
+        with self._connect() as con:
+            row = con.execute("SELECT * FROM approvals WHERE request_id = ?", (request_id,)).fetchone()
+        return self._approval_from_row(row) if row else None
+
     def create_operation(
         self,
         *,
