@@ -60,6 +60,34 @@ PUBLIC_PROGRESS_KEYS = {
 }
 
 
+def _public_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
+    errors = []
+    for error in exc.errors(include_context=True, include_input=False, include_url=False):
+        location = list(error["loc"])
+        error_type = error["type"]
+        # Extra field names are supplied by the caller and can contain arbitrary data.
+        if error_type == "extra_forbidden" and location:
+            location[-1] = "<extra_field>"
+        row = {"loc": location, "type": error_type, "msg": error["msg"], "code": error_type}
+        context = error.get("ctx") or {}
+        if error_type == "value_error":
+            reason = str(context.get("error") or "")
+            if reason == "translated_payload_requires_translated_status":
+                row.update(code=reason, fields=["status", "source_sha256", "translated_lines"],
+                           correction="For original lyrics omit source_sha256 and translated_lines; translated status requires the source binding.")
+            elif reason in {"lyrics_source_operation_required", "lyrics_source_sha256_required", "lyrics_status_reason_required"}:
+                row["code"] = reason
+                row["correction"] = {
+                    "lyrics_source_operation_required": "Supply the succeeded source lyrics Operation ID.",
+                    "lyrics_source_sha256_required": "Supply the canonical source SHA-256 for translated lyrics.",
+                    "lyrics_status_reason_required": "Supply a nonblank reason for the selected status.",
+                }[reason]
+        elif error_type == "string_pattern_mismatch":
+            row["expected_pattern"] = context.get("pattern")
+        errors.append(row)
+    return errors
+
+
 class ApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -526,7 +554,10 @@ def create_app(
                 content={
                     "ok": False,
                     "detail": "action_input_invalid",
-                    "errors": exc.errors(include_context=False, include_input=False),
+                    "action": action.name,
+                    "operation_created": False,
+                    "business_side_effects": False,
+                    "errors": _public_validation_errors(exc),
                 },
             )
         # Keep previously stored inputs identical for request_id retries.

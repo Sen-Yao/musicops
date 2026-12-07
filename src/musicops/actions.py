@@ -450,9 +450,9 @@ class LyricsUpdateItem(ActionInput):
     file_path: str = Field(min_length=1, max_length=2000)
     lyrics: str = Field(default="", max_length=500000)
     lyrics_sha256: str = Field(default="", pattern=r"^$|^[0-9a-fA-F]{64}$")
-    source_operation_id: str = Field(default="", max_length=200)
-    source_sha256: str = Field(default="", pattern=r"^$|^[0-9a-fA-F]{64}$")
-    translated_lines: list[str] = Field(default_factory=list, max_length=5000)
+    source_operation_id: str = Field(default="", max_length=200, description="Required for original, translated, and translation_failed; use the succeeded lyrics.fetch Operation ID.")
+    source_sha256: str = Field(default="", pattern=r"^$|^[0-9a-fA-F]{64}$", description="Only for translated status: canonical source lyric SHA-256. Omit for original.")
+    translated_lines: list[str] = Field(default_factory=list, max_length=5000, description="Only for translated status; match the bound source lines.")
     evidence_operation_ids: list[str] = Field(default_factory=list, max_length=20)
 
     @model_validator(mode="after")
@@ -523,6 +523,24 @@ class AddInput(ActionInput):
 
 
 class StagedLyricsInput(ActionInput):
+    model_config = ConfigDict(json_schema_extra={
+        "allOf": [
+            {
+                "if": {"properties": {"status": {"enum": ["translated", "original", "translation_failed"]}}},
+                "then": {"required": ["source_operation_id"], "properties": {"source_operation_id": {"minLength": 1}}},
+            },
+            {
+                "if": {"properties": {"status": {"const": "translated"}}},
+                "then": {"required": ["source_sha256"], "properties": {"source_sha256": {"pattern": "^[0-9a-fA-F]{64}$"}}},
+                "else": {"properties": {"source_sha256": {"const": ""}, "translated_lines": {"maxItems": 0}}},
+            },
+            {
+                "if": {"properties": {"status": {"enum": ["translation_failed", "unavailable", "instrumental"]}}},
+                "then": {"required": ["reason"], "properties": {"reason": {"minLength": 1}}},
+            },
+        ],
+    })
+
     status: Literal["translated", "original", "translation_failed", "unavailable", "instrumental"]
     source_operation_id: str = Field(default="", max_length=200)
     source_sha256: str = Field(default="", pattern=r"^$|^[0-9a-fA-F]{64}$")
@@ -1848,15 +1866,45 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "library.import.prepare": {
         "summary": "Create normalized staged bytes from one downloaded temporary audio file.",
-        "preconditions": ["The download must be normalized_staged and its temporary source must still be available."],
+        "preconditions": [
+            "The download must be normalized_staged and its temporary source must still be available.",
+            "For original lyrics, supply status=original and source_operation_id from lyrics.fetch; omit source_sha256 and translated_lines.",
+            "For translated lyrics, supply status=translated, source_operation_id, canonical source_sha256 and translated_lines; source binding is verified.",
+            "For translation_failed, unavailable or instrumental, provide a reason; translation_failed also requires the source Operation.",
+        ],
         "dependencies": ["Use temporary_file.id from download.fetch and the succeeded metadata.fetch manifest binding."],
         "returns": ["staged_file.id, target_file_path, staged hash, canonical metadata, and warnings"],
+        "example": {
+            "input": {
+                "temporary_file_id": "temp_example", "metadata_operation_id": "op_example_metadata",
+                "manifest_sha256": "1" * 64, "provider_track_id": "example-track",
+                "lyrics": {"status": "original", "source_operation_id": "op_example_lyrics"},
+                "content_rating": "unknown", "content_rating_reason": "No authoritative rating evidence",
+            },
+            "request_id": "example-prepare-001",
+            "note": "Fictitious identifiers; replace with references from the selected Operations.",
+        },
     },
     "library.import": {
         "summary": "Publish one server-generated staged artifact after collision and policy checks.",
         "preconditions": ["Use the exact staged_file.id and target_file_path returned by library.import.prepare."],
         "dependencies": ["Use manifest_sha256 from the same metadata.fetch evidence."],
         "returns": ["verified publication result, read-back facts, and Navidrome refresh status"],
+    },
+    "library.update_metadata": {
+        "summary": "Apply explicit metadata field patches to confirmed library paths.",
+        "preconditions": ["Confirm the live file identity and supply only changes to the fields supported by the input contract."],
+        "returns": ["Per-file mutation and read-back verification."],
+    },
+    "library.update_cover": {
+        "summary": "Write a selected image to confirmed library paths.",
+        "preconditions": ["Supply cover_base64 without a Data URI prefix, media_type and the SHA-256 of the decoded image."],
+        "returns": ["Per-file cover hash and read-back verification."],
+    },
+    "library.delete": {
+        "summary": "Permanently delete explicitly identified library files.",
+        "preconditions": ["Use confirmed live library file paths; index paths and filename candidates alone are insufficient."],
+        "returns": ["Per-file deletion result and verification."],
     },
     "library.update_lyrics": {
         "summary": "Write exact lyric text to existing library files under the live mutation policy.",
