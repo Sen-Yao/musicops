@@ -213,7 +213,14 @@ class AlbumDiagnoseInput(ActionInput):
     artist: str = Field(default="", max_length=500)
     canonical_tracks: list[dict[str, Any]] = Field(default_factory=list, max_length=500)
     candidate_paths: list[str] = Field(default_factory=list, max_length=500)
+    index_song_ids: list[str] | None = Field(default=None, min_length=2, max_length=20, description="Optional selected Navidrome song IDs; compare actual album IDs and reported grouping fields. Supply candidate_paths to bound the local diagnosis.")
     max_scanned: int = Field(default=50000, ge=1, le=100000)
+
+    @model_validator(mode="after")
+    def validate_index_scope(self) -> "AlbumDiagnoseInput":
+        if self.index_song_ids is not None and (not self.candidate_paths or len(set(self.index_song_ids)) < 2 or any(not value.strip() or len(value) > 500 for value in self.index_song_ids)):
+            raise ValueError("index_group_diagnosis_requires_candidate_paths_and_distinct_song_ids")
+        return self
 
 
 class AlbumMetadataAuditInput(ActionInput):
@@ -702,7 +709,13 @@ def _library_read(context: ActionContext, _operation: OperationRecord, model: Li
 
 
 def _album_diagnose(context: ActionContext, _operation: OperationRecord, model: AlbumDiagnoseInput) -> ActionResult:
-    return ActionResult(_require_ok(context.library_inspector.diagnose_album(**model.model_dump()), "album_diagnose_failed"))
+    result = _require_ok(context.library_inspector.diagnose_album(**model.model_dump(exclude={"index_song_ids"})), "album_diagnose_failed")
+    if model.index_song_ids is not None:
+        if context.navidrome_client.configured():
+            result["index_group_evidence"] = context.navidrome_client.selected_album_group_evidence(model.index_song_ids)
+        else:
+            result["index_group_evidence"] = {"observation_status": "inconclusive", "reason": "navidrome_not_configured"}
+    return ActionResult(result)
 
 
 def _candidate_match_evidence(item: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
@@ -1785,6 +1798,12 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "request_id": "example-library-read-001",
             "note": "Fictitious read-only example",
         },
+    },
+    "library.album_diagnose": {
+        "summary": "Compare library file metadata with the intended release and optionally inspect selected Navidrome album groups.",
+        "preconditions": ["Bound the local diagnosis with candidate_paths. Supply at least two distinct current index_song_ids for observation of actual grouping."],
+        "returns": ["File metadata, canonical differences, dry-run repair suggestions; optional index_group_evidence with observed album IDs, release-date differences, scan status, and unknowns."],
+        "side_effects": ["Read-only. The index grouping is a separate observation from release identity; no repair is applied."],
     },
     "navidrome.search": {
         "summary": "Search the Navidrome index for track identity and indexed audio quality.",

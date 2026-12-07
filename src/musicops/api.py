@@ -562,7 +562,7 @@ def create_app(
             )
         # Keep previously stored inputs identical for request_id retries.
         normalized_input = validated.model_dump(
-            mode="json", exclude_none=action.name in {"library.search", "download.search"},
+            mode="json", exclude_none=action.name in {"library.search", "download.search", "library.album_diagnose"},
         )
         if action.name == "download.fetch":
             if normalized_input["candidate_ref"] is None:

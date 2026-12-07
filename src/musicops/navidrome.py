@@ -99,6 +99,81 @@ class NavidromeClient:
             return {"ok": False, "error_type": "index_identity_unconfirmed"}
         return {"ok": True, "song": _song_row(rows[0])}
 
+    def album_identity_by_id(self, album_id: str) -> dict[str, Any]:
+        try:
+            root = ET.fromstring(self._request_text("getAlbum.view", {"id": album_id}))
+            element = root.find(f".//{SUBSONIC_NS}album")
+        except Exception as exc:
+            return {"album_id": album_id, "status": "unavailable", "error_type": type(exc).__name__}
+        if root.get("status") != "ok" or element is None or element.get("id") != album_id:
+            return {"album_id": album_id, "status": "unconfirmed"}
+        date = element.find(f"{SUBSONIC_NS}releaseDate")
+        release_date = element.get("releaseDate") or ""
+        if date is not None and date.get("year"):
+            release_date = date.get("year")
+            for field in ("month", "day"):
+                if not date.get(field):
+                    break
+                release_date += "-" + date.get(field).zfill(2)
+        return {
+            "album_id": album_id, "status": "observed",
+            "album": element.get("name") or "",
+            "album_artist": element.get("artist") or "",
+            "album_artist_id": element.get("artistId") or "",
+            "musicbrainz_album_id": element.get("musicBrainzId") or element.get("musicBrainzAlbumId") or "",
+            "album_version": element.get("albumVersion") or "",
+            "release_date": release_date,
+            "release_date_reported": bool(release_date),
+            "year": element.get("year") or "",
+        }
+
+    def selected_album_group_evidence(self, song_ids: list[str]) -> dict[str, Any]:
+        """Compare current album IDs and available group evidence for explicitly selected index rows."""
+        songs = []
+        unavailable = []
+        groups = {}
+        for song_id in dict.fromkeys(song_ids):
+            lookup = self.song_by_id(song_id)
+            song = lookup.get("song")
+            if not lookup.get("ok") or not song or not song.get("albumId"):
+                unavailable.append({"song_id": song_id, "status": "unconfirmed_or_missing"})
+                continue
+            songs.append(song)
+            album_id = song["albumId"]
+            if album_id not in groups:
+                groups[album_id] = self.album_identity_by_id(album_id)
+        try:
+            root = ET.fromstring(self._request_text("getScanStatus.view"))
+            scan = root.find(f".//{SUBSONIC_NS}scanStatus")
+            scan_value = scan.get("scanning") if root.get("status") == "ok" and scan is not None else None
+            scanning = {"true": True, "false": False}.get(scan_value)
+        except Exception:
+            scanning = None
+        complete = not unavailable and len(songs) >= 2 and all(group["status"] == "observed" for group in groups.values())
+        differences = []
+        for field in ("album", "album_artist", "album_artist_id", "musicbrainz_album_id", "album_version", "release_date"):
+            values = [{"album_id": group["album_id"], "value": group.get(field) or None} for group in groups.values()]
+            if len({row["value"] for row in values}) > 1:
+                differences.append({
+                    "field": field, "values": values,
+                    "evidence_source": "navidrome_getAlbum",
+                    "has_unreported_value": any(row["value"] is None for row in values),
+                })
+        split = len(groups) > 1
+        return {
+            "evidence_source": "navidrome_index",
+            "scope": "selected_index_songs",
+            "observation_status": "scan_in_progress" if scanning is True else ("observed" if complete and scanning is False else "inconclusive"),
+            "scan_in_progress": scanning,
+            "songs": songs, "groups": list(groups.values()), "unavailable": unavailable,
+            "split_observed": split,
+            "same_group_observed": complete and not split and bool(groups),
+            "group_field_differences": differences,
+            "possible_grouping_fields": ["musicbrainz_album_id", "album_artist_id", "album", "album_version", "release_date"],
+            "grouping_configuration_verified": False,
+            "release_identity_authority": "index_observation_only",
+        }
+
     def review_cover_evidence(self, title: str, artist: str, count: int = 5) -> dict[str, Any]:
         query = f"{title or ''} {artist or ''}".strip()
         if not query:
@@ -345,6 +420,13 @@ def _song_row(song: ET.Element) -> dict[str, Any]:
         "coverArt": song.get("coverArt") or "",
         "coverArtId": song.get("coverArt") or "",
         "albumId": song.get("albumId") or "",
+        "albumArtist": song.get("albumArtist") or "; ".join(
+            row.get("name") or "" for row in song.findall(f"{SUBSONIC_NS}albumArtists")
+        ),
+        "albumArtistIds": [row.get("id") for row in song.findall(f"{SUBSONIC_NS}albumArtists") if row.get("id")],
+        "musicBrainzAlbumId": song.get("musicBrainzAlbumId") or "",
+        "track": _safe_int(song.get("track")),
+        "discNumber": _safe_int(song.get("discNumber")),
         "year": song.get("year") or "",
         "releaseDate": song.get("releaseDate") or "",
         "date": song.get("date") or "",
@@ -390,7 +472,7 @@ def _metadata_row_matches(row: dict[str, Any], expected: dict[str, Any]) -> bool
     row_artist = _norm_text(row.get("artist"))
     if artist and artist not in row_artist:
         return False
-    if album_artist and album_artist not in row_artist:
+    if album_artist and album_artist not in _norm_text(row.get("albumArtist") or row.get("artist")):
         return False
     return bool(title or album or artist or album_artist)
 
