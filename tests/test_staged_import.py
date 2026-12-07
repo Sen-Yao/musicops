@@ -265,6 +265,36 @@ def _seed_download(app, *, explicit: bool, candidate_artist: str = "Future", qua
     return record.id
 
 
+@pytest.mark.parametrize("quality,selected,binding,error", [
+    ("invalid", "invalid", False, "download_quality_evidence_invalid"),
+    ("Hi-Res", "HQ", False, "download_quality_evidence_invalid"),
+    ("Hi-Res", "Hi-Res", True, "download_manifest_binding_mismatch"),
+])
+def test_prepare_rejects_invalid_quality_or_binding(tmp_path, quality, selected, binding, error):
+    app, _, provider, _ = _app(tmp_path, cover=False)
+    source_id = _seed_download(app, explicit=True, quality=quality)
+    source = app.state.store.get_temporary_file(source_id)
+    app.state.store.mark_temporary_deleted(source_id, at=source.created_at)
+    metadata = {**source.metadata, "quality_selection": {"requested": quality, "selected": selected}}
+    if binding:
+        metadata["metadata_operation_id"] = "wrong-operation"
+    replacement = app.state.store.create_temporary_file(
+        kind="downloaded_audio", path=source.path, sha256=source.sha256, size=source.size,
+        media_type=source.media_type, source_operation_id=source.source_operation_id, metadata=metadata,
+    )
+    with TestClient(app) as client:
+        metadata_operation_id = _metadata_fetch(client, provider)
+        response = submit(client, "library.import.prepare", {
+            "temporary_file_id": replacement.id, "metadata_operation_id": metadata_operation_id,
+            "manifest_sha256": provider.digest, "provider_track_id": "track-1",
+            "lyrics": {"status": "unavailable", "reason": "fixture"},
+            "content_rating": "explicit", "content_rating_reason": "fixture",
+        }, "reject-quality-or-binding")
+        operation = wait_for_operation(client, response.json()["operation"]["operation_id"])
+        assert operation["status"] == "failed"
+        assert operation["error"]["code"] == error
+
+
 def test_normalized_prepare_rejects_explicit_audio_only_source(tmp_path):
     app, _library_root, provider, _navidrome = _app(tmp_path, cover=False)
     source_id = _seed_download(app, explicit=True)
