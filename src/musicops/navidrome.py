@@ -80,30 +80,24 @@ class NavidromeClient:
     def search_songs(self, query: str, count: int = 5) -> list[dict[str, Any]]:
         xml_text = self._request_text("search3.view", {"query": query, "songCount": count})
         root = ET.fromstring(xml_text)
-        songs: list[dict[str, Any]] = []
-        for song in root.findall(f".//{SUBSONIC_NS}song"):
-            songs.append(
-                {
-                    "id": song.get("id") or "",
-                    "title": song.get("title") or "",
-                    "artist": song.get("artist") or "",
-                    "album": song.get("album") or "",
-                    "duration": _safe_int(song.get("duration")),
-                    "path": song.get("path") or "",
-                    "bitRate": _positive_int(song.get("bitRate")),
-                    "samplingRate": _positive_int(song.get("samplingRate")),
-                    "bitDepth": _positive_int(song.get("bitDepth")),
-                    "suffix": song.get("suffix") or None,
-                    "size": _positive_int(song.get("size")),
-                    "coverArt": song.get("coverArt") or "",
-                    "coverArtId": song.get("coverArt") or "",
-                    "albumId": song.get("albumId") or "",
-                    "year": song.get("year") or "",
-                    "releaseDate": song.get("releaseDate") or "",
-                    "date": song.get("date") or "",
-                }
-            )
-        return songs
+        if root.get("status") != "ok":
+            raise RuntimeError("navidrome_search_failed")
+        return [_song_row(song) for song in root.findall(f".//{SUBSONIC_NS}song")]
+
+    def song_by_id(self, song_id: str) -> dict[str, Any]:
+        try:
+            root = ET.fromstring(self._request_text("getSong.view", {"id": song_id}))
+        except Exception as exc:
+            return {"ok": False, "error_type": type(exc).__name__}
+        if root.get("status") != "ok":
+            error = root.find(f".//{SUBSONIC_NS}error")
+            if error is not None and error.get("code") == "70":
+                return {"ok": True, "song": None}
+            return {"ok": False, "error_type": "navidrome_lookup_failed"}
+        rows = root.findall(f".//{SUBSONIC_NS}song")
+        if len(rows) != 1 or rows[0].get("id") != song_id:
+            return {"ok": False, "error_type": "index_identity_unconfirmed"}
+        return {"ok": True, "song": _song_row(rows[0])}
 
     def review_cover_evidence(self, title: str, artist: str, count: int = 5) -> dict[str, Any]:
         query = f"{title or ''} {artist or ''}".strip()
@@ -333,6 +327,28 @@ class NavidromeClient:
         except Exception as exc:
             return {"present": False, "cover_art_id": cover_id, "error_type": exc.__class__.__name__}
         return {"present": False, "cover_art_id": cover_id}
+
+
+def _song_row(song: ET.Element) -> dict[str, Any]:
+    return {
+        "id": song.get("id") or "",
+        "title": song.get("title") or "",
+        "artist": song.get("artist") or "",
+        "album": song.get("album") or "",
+        "duration": _safe_int(song.get("duration")),
+        "path": song.get("path") or "",
+        "bitRate": _positive_int(song.get("bitRate")),
+        "samplingRate": _positive_int(song.get("samplingRate")),
+        "bitDepth": _positive_int(song.get("bitDepth")),
+        "suffix": song.get("suffix") or None,
+        "size": _positive_int(song.get("size")),
+        "coverArt": song.get("coverArt") or "",
+        "coverArtId": song.get("coverArt") or "",
+        "albumId": song.get("albumId") or "",
+        "year": song.get("year") or "",
+        "releaseDate": song.get("releaseDate") or "",
+        "date": song.get("date") or "",
+    }
 
 
 def _positive_int(value: Any) -> int | None:

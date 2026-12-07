@@ -175,7 +175,8 @@ class NoInput(ActionInput):
 
 
 class LibrarySearchInput(ActionInput):
-    query: str | None = Field(default=None, min_length=1, max_length=500, description="Legacy text or a MusicOps file path.")
+    index_song_id: str | None = Field(default=None, min_length=1, max_length=500, description="Resolve a current Navidrome song record; a nonmatching path returns unverified candidates.")
+    query: str | None = Field(default=None, min_length=1, max_length=2000, description="Text or a MusicOps file path. Legacy directory/audio paths are exact; use search_mode=text for slash-containing text.")
     title: str | None = Field(default=None, min_length=1, max_length=500, description="Exact track title. Supply with artist in place of query.")
     artist: str | None = Field(default=None, min_length=1, max_length=500, description="Exact track artist. Supply with title in place of query.")
     limit: int = Field(default=20, ge=1, le=100)
@@ -184,13 +185,18 @@ class LibrarySearchInput(ActionInput):
         default="all",
         description="all returns every match. any returns one verified match for existence preflight and may stop early.",
     )
+    search_mode: Literal["exact_path", "filename", "text"] | None = Field(default=None, description="Exact path never scans; filename returns candidates only; text searches tags.")
     include: list[Literal["lyrics_summary"]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_search_selector(self) -> LibrarySearchInput:
+        if self.index_song_id is not None:
+            if self.query is None and self.title is None and self.artist is None and self.search_mode is None:
+                return self
+            raise ValueError("index_song_id_is_exclusive")
         if self.title is None and self.artist is None and self.query is not None:
             return self
-        if self.query is None and (self.title or "").strip() and (self.artist or "").strip():
+        if self.query is None and self.search_mode in (None, "text") and (self.title or "").strip() and (self.artist or "").strip():
             return self
         raise ValueError("supply query or both title and artist")
 
@@ -658,11 +664,18 @@ def _require_ok(payload: dict[str, Any], code: str, *, retryable: bool = False) 
 
 
 def _library_search(context: ActionContext, _operation: OperationRecord, model: LibrarySearchInput) -> ActionResult:
+    if model.index_song_id is not None:
+        index = _require_ok(context.navidrome_client.song_by_id(model.index_song_id), "navidrome_lookup_failed", retryable=True)
+        return ActionResult(context.library_inspector.locate_index_song(
+            model.index_song_id, index.get("song"), limit=model.limit, max_scanned=model.max_scanned,
+        ))
     kwargs = {"include": set(model.include)} if model.include else {}
     if model.match_mode != "all":
         kwargs["match_mode"] = model.match_mode
     if model.title is not None:
         kwargs.update(title=model.title, artist=model.artist)
+    if model.search_mode is not None:
+        kwargs["search_mode"] = model.search_mode
     return ActionResult(context.library_inspector.search_files(model.query or "", model.limit, model.max_scanned, **kwargs))
 
 
@@ -1726,9 +1739,9 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.search": {
         "summary": "Search server-side audio paths and metadata for an existing track before acquisition.",
         "preconditions": [
-            "Send title and artist separately for exact tag matching. Legacy query still searches paths or text.",
-            "Use match_mode any for one verified match. Use all to inspect alternatives and check search_exhaustive.",
-            "A partial result, warning, or failed operation does not establish that the track is absent.",
+            "Send title and artist separately for tag matching; directory/audio paths use exact lookup without a fallback. Explicit search_mode=text searches tags, filename returns bounded filename candidates, exact_path checks a specific relative path.",
+            "Use match_mode any for one verified tag match or all to inspect alternatives. Filename candidates are discovery evidence; confirm identity with library.read before any mutation.",
+            "For an indexed track use index_song_id alone to re-read the current record and check its path/identity. Missing paths produce bounded discovery candidates, never a verified mapping. A partial result, warning, or failed operation does not establish that the track is absent.",
         ],
         "dependencies": [],
         "returns": [
@@ -1743,7 +1756,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "library.read": {
         "summary": "Read authoritative evidence for one server-side library path.",
-        "preconditions": ["Use a confirmed MusicOps file_path. A Navidrome index path can be stale."],
+        "preconditions": ["Use a confirmed MusicOps file_path. A Navidrome index path can be stale. library.search with index_song_id checks live path evidence."],
         "dependencies": ["Use library.search or a prior MusicOps file operation to obtain file_path."],
         "returns": [
             "exists and selected evidence for the current file",

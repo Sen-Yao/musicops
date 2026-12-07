@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import tempfile
@@ -135,7 +135,7 @@ class LibraryInspector:
         if not str(file_path or "").strip():
             raise ValueError("invalid_path")
         requested = Path(file_path)
-        if requested.is_absolute() or ".." in requested.parts:
+        if "\x00" in file_path or requested.is_absolute() or PureWindowsPath(file_path).drive or ".." in requested.parts or ".." in PureWindowsPath(file_path).parts:
             raise ValueError("invalid_path")
         resolved = (self.library_root / requested).resolve()
         if resolved != self.library_root and self.library_root not in resolved.parents:
@@ -166,6 +166,7 @@ class LibraryInspector:
         match_mode: Literal["all", "any"] = "all",
         title: str | None = None,
         artist: str | None = None,
+        search_mode: Literal["exact_path", "filename", "text"] | None = None,
     ) -> dict[str, Any]:
         started = perf_counter()
         query = (query or "").strip()
@@ -204,7 +205,7 @@ class LibraryInspector:
         limit_reached = False
         excluded_directory_count = 0
         search_strategy = "recursive_metadata"
-        if not self.library_root.exists():
+        if not self.library_root.exists() and search_mode not in ("exact_path", None):
             return {
                 "ok": True,
                 "query": query,
@@ -225,13 +226,29 @@ class LibraryInspector:
             }
 
         exact_path: Path | None = None
-        if not identity and ("/" in query or "\\" in query):
-            try:
-                candidate_path = self._resolve(query.replace("\\", "/"))
-            except ValueError:
-                candidate_path = None
-            if candidate_path is not None and candidate_path.is_file() and candidate_path.suffix.lower().lstrip(".") in _AUDIO_SUFFIXES:
-                exact_path = candidate_path
+        # A legacy query with an audio suffix denotes a specific file.
+        # Explicit text mode retains searches containing slashes (e.g. artist names).
+        is_path_query = search_mode == "exact_path" or (
+            search_mode is None and not identity
+            and Path(query.replace("\\", "/")).suffix.lower().lstrip(".") in _AUDIO_SUFFIXES
+        )
+        if is_path_query:
+            search_strategy = "exact_path"
+            path_evidence = self.resolve_path(query.replace("\\", "/"))
+            if path_evidence.get("ok") and path_evidence.get("is_file") and path_evidence.get("suffix") in _AUDIO_SUFFIXES:
+                exact_path = self._resolve(query.replace("\\", "/"))
+            else:
+                invalid = not path_evidence.get("ok")
+                return {
+                    "ok": not invalid, "query": query, "search_strategy": "exact_path",
+                    "match_status": "inconclusive" if invalid else "not_found",
+                    "location_status": "invalid_path" if invalid else "exact_path_missing",
+                    "search_exhaustive": not invalid, "partial": False,
+                    "scanned_count": 0, "metadata_read_count": 0,
+                    "elapsed_seconds": round(perf_counter() - started, 6),
+                    "limit": bounded_limit, "max_scanned": bounded_max_scanned,
+                    "match_mode": match_mode, "result_count": 0, "warnings": [], "results": [],
+                }
 
         def iter_audio_paths():
             nonlocal excluded_directory_count
@@ -324,6 +341,27 @@ class LibraryInspector:
             values = [str(value) for value in metadata.values() if value not in (None, "")]
             return _matches_search_query([*paths, *values], query, match_mode=match_mode)
 
+        if search_mode == "filename":
+            search_strategy = "filename_candidate_only"
+            for path in paths:
+                if scanned_count >= bounded_max_scanned:
+                    partial = True
+                    break
+                scanned_count += 1
+                rel = path.relative_to(self.library_root).as_posix()
+                if not is_filename_candidate(rel):
+                    continue
+                rel, evidence = read_evidence(path)
+                if evidence.get("ok") is False or not evidence.get("exists"):
+                    continue
+                results.append(build_result(path, rel, evidence))
+                if len(results) >= bounded_limit or match_mode == "any":
+                    break
+            output = response(exhaustive=False)
+            output["match_status"] = "found" if results else "inconclusive"
+            output["location_status"] = "filename_candidates"
+            return output
+
         if match_mode == "any" and exact_path is None:
             audio_paths: list[Path] = []
             evaluated_paths: set[Path] = set()
@@ -387,7 +425,67 @@ class LibraryInspector:
             if exact_path is None and not matches_metadata(metadata, rel):
                 continue
             results.append(build_result(path, rel, evidence))
-        return response(exhaustive=not partial)
+        output = response(exhaustive=not partial)
+        if exact_path is not None:
+            output["location_status"] = "exact_path_exists"
+            if not output["results"]:
+                output["match_status"] = "inconclusive"
+        return output
+
+    def locate_index_song(
+        self, song_id: str, song: dict[str, Any] | None, *, limit: int, max_scanned: int,
+    ) -> dict[str, Any]:
+        """Validate the current index path; alternate filenames are discovery only."""
+        started = perf_counter()
+        result = {
+            "ok": True, "index_song_id": song_id, "index_record": song,
+            "location_status": "index_record_missing", "match_status": "inconclusive",
+            "results": [], "result_count": 0, "scanned_count": 0, "metadata_read_count": 0,
+            "search_exhaustive": False, "partial": False,
+        }
+        if song is not None:
+            index_path = str(song.get("path") or "")
+            if not index_path:
+                result["location_status"] = "index_path_unknown"
+            else:
+                exact = self.search_files(index_path, limit=1, search_mode="exact_path")
+                result.update(scanned_count=exact["scanned_count"], metadata_read_count=exact["metadata_read_count"])
+                result["location_status"] = "index_path_missing"
+                if not exact["ok"]:
+                    result["location_status"] = "invalid_index_path"
+                elif exact.get("location_status") == "exact_path_exists":
+                    rows = exact["results"]
+                    if rows:
+                        row = rows[0]
+                        metadata = row["metadata"]
+                        identity_matches = all(
+                            song.get(field) and _normalized_search_text(song[field]) == _normalized_search_text(metadata.get(field))
+                            for field in ("title", "artist", "album")
+                        )
+                        size_matches = bool(song.get("size")) and song["size"] == row["size_bytes"]
+                        if identity_matches and size_matches:
+                            result.update(location_status="verified_index_path", match_status="found", results=rows, result_count=1)
+                        else:
+                            result["location_status"] = "index_record_stale_or_unconfirmed"
+                    else:
+                        result["location_status"] = "index_file_unreadable"
+                elif song.get("title") and song.get("artist"):
+                    remaining = self.search_files(
+                        f"{song['title']} {song['artist']}", limit=limit, max_scanned=max_scanned,
+                        search_mode="filename",
+                    )
+                    candidates = remaining["results"]
+                    result.update(
+                        candidate_count=len(candidates), candidates=candidates,
+                        scanned_count=remaining["scanned_count"], metadata_read_count=remaining["metadata_read_count"],
+                        partial=remaining["partial"],
+                    )
+                    if len(candidates) > 1:
+                        result["location_status"] = "ambiguous_candidates"
+                    elif candidates:
+                        result["location_status"] = "unverified_candidate"
+        result["elapsed_seconds"] = round(perf_counter() - started, 6)
+        return result
 
     def scan_missing_album(
         self,
