@@ -48,11 +48,11 @@ def _sha256_json(value) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _audio_fixture(path: Path) -> None:
+def _audio_fixture(path: Path, frequency: int = 440) -> None:
     subprocess.run(
         [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+            "-f", "lavfi", "-i", f"sine=frequency={frequency}:duration=0.3",
             "-metadata", "title=Untrusted Download Title",
             "-metadata", "artist=Untrusted Artist",
             "-metadata", "comment=provider-private-comment",
@@ -506,6 +506,88 @@ def test_personal_auto_normalized_import_publishes_exact_bytes_without_approval(
         assert navidrome.scans == 1
         with app.state.store._connect() as con:
             assert con.execute("SELECT count(*) FROM approvals").fetchone()[0] == 0
+
+
+def test_prepare_reuses_original_resources_and_publishes_with_one_write(tmp_path):
+    from mutagen.flac import FLAC, Picture
+
+    app, library_root, provider, navidrome = _app(tmp_path, cover=False)
+    source_id = _seed_download(app, explicit=False, quality="HQ")
+    target = "Canonical Song - Future.flac"
+    old = library_root / target
+    _audio_fixture(old, frequency=330)
+    previous = FLAC(old)
+    previous["title"] = "Canonical Song"
+    previous["artist"] = "Future"
+    previous["albumartist"] = "Soundtrack Ensemble"
+    previous["lyrics"] = "[00:01.00]Existing lyric\n[00:01.00]既有歌词"
+    png = base64.b64decode(_manifest(cover=True)[1]["cover_base64"])
+    cover = Picture()
+    cover.type = 3
+    cover.mime = "image/png"
+    cover.data = png
+    previous.add_picture(cover)
+    previous.save()
+    before = old.read_bytes()
+    cover_digest = hashlib.sha256(png).hexdigest()
+    audio_source = Path(app.state.store.get_temporary_file(source_id).path)
+
+    def pcm(path):
+        return subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0", "-f", "s16le", "-"],
+            check=True, capture_output=True,
+        ).stdout
+
+    with TestClient(app) as client:
+        source_pcm = pcm(audio_source)
+        assert source_pcm != pcm(old)
+        original = LibraryInspector(library_root).evidence_for_file(target, include={"audio", "lyrics_summary", "cover_summary"})
+        metadata_id = _metadata_fetch(client, provider)
+        inputs = {
+            "temporary_file_id": source_id, "metadata_operation_id": metadata_id, "provider_track_id": "track-1",
+            "manifest_sha256": provider.digest, "content_rating": "unknown",
+            "lyrics_source": {"type": "library_file", "file_path": target, "expected_sha256": original["lyrics"]["choices"][0]["sha256"]},
+            "cover_source": {"type": "library_file", "file_path": target, "cover_sha256": cover_digest},
+            "album_artist_override": "Soundtrack Ensemble",
+        }
+        conflicting = submit(client, "library.import.prepare", {**inputs, "lyrics": {"status": "original"}}, "prepare-conflict-001")
+        assert conflicting.status_code == 422
+        wrong_cover = {**inputs, "cover_source": {**inputs["cover_source"], "cover_sha256": "0" * 64}}
+        rejected = submit(client, "library.import.prepare", wrong_cover, "prepare-incorrect-cover")
+        failed = wait_for_operation(client, rejected.json()["operation"]["operation_id"])
+        assert failed["status"] == "failed" and failed["error"]["code"].startswith("resource_")
+        response = submit(client, "library.import.prepare", inputs, "prepare-preserve-001")
+        staged = wait_for_operation(client, response.json()["operation"]["operation_id"])
+        assert staged["status"] == "succeeded", staged.get("error")
+        assert old.read_bytes() == before and navidrome.scans == 0
+        assert staged["result"]["album_artist_override"] == {"manifest": "Future", "staged": "Soundtrack Ensemble"}
+        assert staged["result"]["cover"]["sha256"] == cover_digest
+        artifact = staged["result"]["staged_file"]["temporary_file_id"]
+        record = app.state.store.get_temporary_file(artifact)
+        assert record.metadata["manifest_sha256"] == provider.digest
+        payload = {"staged_file_id": artifact, "target_file_path": target, "manifest_sha256": provider.digest}
+        collision = submit(client, "library.import", payload, "preserve-import-conflict")
+        assert collision.status_code == 422 and collision.json()["detail"] == "replacement_decision_required"
+        assert old.read_bytes() == before
+        backup = library_root / "Original.mp3.flac"
+        preview = submit(client, "library.move", {"items": [{"file_path": target, "target_file_path": backup.name}]}, "preserve-move-preview")
+        assert approve(client, preview.json()["approval"]["approval_id"], "preserve-move-execute")["status"] == "succeeded"
+        assert not old.exists() and backup.read_bytes() == before
+        preview = submit(client, "library.import", payload, "preserve-import-preview")
+        approval_id = preview.json()["approval"]["approval_id"]
+        review = client.get(f"/approvals/{approval_id}/review").text
+        assert "Future → Soundtrack Ensemble" in review
+        assert approve(client, approval_id, "preserve-import-execute")["status"] == "succeeded"
+        published = FLAC(old)
+        assert published["albumartist"] == ["Soundtrack Ensemble"]
+        assert published["album"] == ["Canonical Album"] and published["tracknumber"][0].split("/")[0] == "1"
+        assert published["lyrics"] == previous["lyrics"]
+        assert published.pictures[0].data == png
+        assert source_pcm == pcm(old)
+        assert navidrome.scans == 2 and backup.read_bytes() == before
+        preview = submit(client, "library.delete", {"items": [{"file_path": backup.name}]}, "preserve-delete-preview")
+        assert approve(client, preview.json()["approval"]["approval_id"], "preserve-delete-execute")["status"] == "succeeded"
+        assert not backup.exists() and old.exists()
 
 
 @pytest.mark.parametrize("candidate_artist", ["Future", "Other Artist", "Future&Guest..", "<script>alert(1)</script>"])

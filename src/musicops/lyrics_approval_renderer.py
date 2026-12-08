@@ -360,6 +360,9 @@ def _render_import_details(item: dict[str, Any], cover_asset: dict[str, Any]) ->
     target_before = item.get("target_before") or {}
 
     warnings: list[str] = []
+    override = item.get("album_artist_override")
+    if override:
+        warnings.append(f"专辑艺人覆盖：{override.get('manifest') or '空'} → {override.get('staged')}")
     identity_match = source.get("identity_match") or {}
     if identity_match and not identity_match.get("compatible"):
         differences = "; ".join(

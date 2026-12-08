@@ -47,18 +47,20 @@ def _payload(value: Any, *, detail: dict[str, Any]) -> str:
     return value
 
 
-def _file_source_path(context: ActionContext, source: str, target: str) -> Path:
+def _file_source_path(context: ActionContext, source: str, target: str | None) -> Path:
     library = context.library_inspector
     try:
         lookup = library.resolve_path(source)
-        target_lookup = library.resolve_path(target)
+        target_lookup = library.resolve_path(target) if target is not None else None
     except (OSError, RuntimeError) as exc:
         raise ActionFailure("resource_path_invalid") from exc
-    if not lookup.get("ok") or not target_lookup.get("ok"):
+    if not lookup.get("ok") or (target_lookup is not None and not target_lookup.get("ok")):
         raise ActionFailure("resource_path_invalid", detail={"source_file_path": source, "target_file_path": target})
     if not lookup["is_file"]:
         raise ActionFailure("resource_file_missing", detail={"file_path": source})
     path = Path(lookup["resolved_path"])
+    if target_lookup is None:
+        return path
     target_path = Path(target_lookup["resolved_path"])
     try:
         aliases_target = target_lookup["is_file"] and path.samefile(target_path)
@@ -77,7 +79,7 @@ def _file_version(path: Path) -> tuple[int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
 
 
-def _read_file_resource(context: ActionContext, source: str, target: str, read: Any) -> tuple[Any, Any]:
+def _read_file_resource(context: ActionContext, source: str, target: str | None, read: Any) -> tuple[Any, Any]:
     path = _file_source_path(context, source, target)
     before = _file_version(path)
     relative = path.relative_to(context.library_inspector.library_root).as_posix()
@@ -97,12 +99,13 @@ def _read_file_resource(context: ActionContext, source: str, target: str, read: 
     return value, relative
 
 
-def cover_resource(context: ActionContext, item: Any, *, validate_image: bool = False) -> tuple[bytes, str, dict[str, Any]]:
-    source = item.cover_source
+def cover_resource(
+    context: ActionContext, source: Any, *, target_file_path: str | None = None, validate_image: bool = False,
+) -> tuple[bytes, str, dict[str, Any]]:
     evidence = source.model_dump(exclude_none=True)
     if source.type == "library_file":
         (data, media_type), evidence["resolved_file_path"] = _read_file_resource(
-            context, source.file_path, item.file_path,
+            context, source.file_path, target_file_path,
             lambda file: context.library_inspector.embedded_cover(file, source.cover_sha256),
         )
     else:
@@ -139,12 +142,13 @@ def cover_resource(context: ActionContext, item: Any, *, validate_image: bool = 
     }
 
 
-def lyrics_resource(context: ActionContext, item: Any) -> tuple[str, dict[str, Any]]:
-    source = item.lyrics_source
+def lyrics_resource(
+    context: ActionContext, source: Any, *, target_file_path: str | None = None,
+) -> tuple[str, dict[str, Any]]:
     evidence = source.model_dump(exclude_none=True)
     if source.type == "library_file":
         (text, tag), evidence["resolved_file_path"] = _read_file_resource(
-            context, source.file_path, item.file_path,
+            context, source.file_path, target_file_path,
             lambda file: context.library_inspector.embedded_lyrics(file, source.tag, source.expected_sha256),
         )
         evidence["tag"] = tag

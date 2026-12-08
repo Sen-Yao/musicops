@@ -14,6 +14,7 @@ from musicops.actions import ActionContext, ActionFailure, StagedLyricsInput, Vm
 from musicops.identity import compare_track_identities, identity_compatible as _identity_compatible
 from musicops.library import LibraryInspector
 from musicops.agent_translation import assemble_bilingual_lrc, validate_canonical_sha256
+from musicops.resource_refs import cover_resource, lyrics_resource
 from musicops.store import OperationRecord
 from musicops.vmomo import file_facts
 
@@ -392,16 +393,25 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
         if actual_value and actual_value != expected_value:
             raise ActionFailure("download_manifest_binding_mismatch", detail={"field": field})
 
-    lyrics, lyrics_audit = _lyrics_for_staging(
-        context,
-        model.lyrics,
-        track=track,
-    )
+    if model.lyrics_source is not None:
+        lyrics, lyrics_source = lyrics_resource(context, model.lyrics_source)
+        lyrics_audit = {
+            "status": "original",
+            "reason": "Copy selected embedded lyrics",
+            "final_sha256": lyrics_source["sha256"],
+            "line_count": len(lyrics.splitlines()),
+            "source": lyrics_source,
+        }
+    else:
+        lyrics, lyrics_audit = _lyrics_for_staging(context, model.lyrics, track=track)
     content_rating = _content_rating_for_staging(context, model, source_record=source)
     cover_data = b""
     cover_media_type = ""
     cover_status = str(cover_payload.get("status") or "unavailable")
-    if cover_status == "available":
+    if model.cover_source is not None:
+        cover_data, cover_media_type, cover_source = cover_resource(context, model.cover_source, validate_image=True)
+        cover_payload = {"status": "available", **cover_source}
+    elif cover_status == "available":
         try:
             cover_data = base64.b64decode(str(cover_payload.get("cover_base64") or ""), validate=True)
             cover_media_type = str(cover_payload.get("media_type") or "")
@@ -435,6 +445,13 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
         )
     }
     canonical_metadata = {key: value for key, value in canonical_metadata.items() if value}
+    album_artist_override = None
+    if model.album_artist_override is not None:
+        album_artist_override = {
+            "manifest": canonical_metadata.get("album_artist", ""),
+            "staged": model.album_artist_override,
+        }
+        canonical_metadata["album_artist"] = model.album_artist_override
     warnings.extend(lyrics_audit.get("warnings") or [])
     warnings.extend(content_rating.get("warnings") or [])
     metadata_operation = context.store.get_operation(model.metadata_operation_id)
@@ -484,6 +501,8 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
         "cover": cover_audit,
         "staged_readback": prepared,
     }
+    if album_artist_override is not None:
+        audit["album_artist_override"] = album_artist_override
     record = context.store.create_temporary_file(
         kind="normalized_staged_import",
         path=str(output_path),
@@ -505,6 +524,7 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
         "content_rating": content_rating,
         "lyrics": lyrics_audit,
         "cover": cover_audit,
+        **({"album_artist_override": album_artist_override} if album_artist_override is not None else {}),
     }
 
 
@@ -584,6 +604,7 @@ def preview_staged_import(context: ActionContext, model: Any) -> dict[str, Any]:
         "manifest_sha256": manifest_sha256,
         "provider_track_id": audit.get("provider_track_id"),
         "canonical_metadata": audit.get("canonical_metadata") or {},
+        **({"album_artist_override": audit["album_artist_override"]} if "album_artist_override" in audit else {}),
         "content_rating": audit.get("content_rating") or {},
         "lyrics": {
             **dict(audit.get("lyrics") or {}),

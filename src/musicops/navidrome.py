@@ -4,6 +4,7 @@ import hashlib
 import os
 import random
 import string
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -57,7 +58,7 @@ class NavidromeClient:
         token = hashlib.md5((self.config.password + salt).encode("utf-8")).hexdigest()
         return {"u": self.config.user, "t": token, "s": salt, "v": self.config.version, "c": self.config.client}
 
-    def _request_text(self, endpoint: str, params: dict[str, Any] | None = None) -> str:
+    def _request_text(self, endpoint: str, params: dict[str, Any] | None = None, *, timeout: float = 15) -> str:
         if not self.configured():
             raise RuntimeError("navidrome_not_configured")
         query_params = self._auth()
@@ -65,7 +66,7 @@ class NavidromeClient:
             query_params.update({k: str(v) for k, v in params.items() if v is not None})
         query = urllib.parse.urlencode(query_params)
         url = f"{self.config.url}/rest/{endpoint}?{query}"
-        with self.opener(urllib.request.Request(url), timeout=15) as response:
+        with self.opener(urllib.request.Request(url), timeout=timeout) as response:
             return response.read().decode("utf-8")
 
     def start_scan(self) -> dict[str, Any]:
@@ -83,6 +84,102 @@ class NavidromeClient:
         if root.get("status") != "ok":
             raise RuntimeError("navidrome_search_failed")
         return [_song_row(song) for song in root.findall(f".//{SUBSONIC_NS}song")]
+
+    def browse_songs(
+        self,
+        *,
+        query: str,
+        suffix: str | None,
+        min_bitrate_kbps: int | None,
+        max_bitrate_kbps: int | None,
+        sort: str,
+        limit: int,
+        offset: int,
+        max_index_rows: int,
+    ) -> dict[str, Any]:
+        """Read OpenSubsonic index pages with a row and time budget."""
+        start = time.monotonic()
+        deadline = start + 15
+        seen: set[str] = set()
+        matches: list[dict[str, Any]] = []
+        rows_observed = 0
+        requests = 0
+        incomplete_reason = "index_row_budget"
+        while rows_observed < max_index_rows:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                incomplete_reason = "index_time_budget"
+                break
+            page_size = min(1000, max_index_rows - rows_observed)
+            requests += 1
+            try:
+                text = self._request_text("search3.view", {
+                    "query": query, "songCount": page_size, "songOffset": rows_observed,
+                    "artistCount": 0, "albumCount": 0,
+                }, timeout=remaining)
+                root = ET.fromstring(text)
+                result = root.find(f"./{SUBSONIC_NS}searchResult3")
+                if root.get("status") != "ok" or result is None:
+                    raise ValueError("navidrome_search_failed")
+                songs = result.findall(f"./{SUBSONIC_NS}song")
+                if len(songs) > page_size:
+                    raise ValueError("navidrome_page_limit_ignored")
+            except (OSError, ET.ParseError, ValueError, RuntimeError) as exc:
+                if not rows_observed:
+                    return {"ok": False, "error_type": type(exc).__name__, "index_requests": requests}
+                incomplete_reason = "index_page_unavailable"
+                break
+            duplicate = False
+            rows_observed += len(songs)
+            for element in songs:
+                identifier = element.get("id")
+                if not identifier or identifier in seen:
+                    duplicate = True
+                    continue
+                seen.add(identifier)
+                song = _song_row(element)
+                bitrate = song["bitRate"]
+                if suffix is not None and str(song.get("suffix") or "").casefold() != suffix:
+                    continue
+                if min_bitrate_kbps is not None and (bitrate is None or bitrate < min_bitrate_kbps):
+                    continue
+                if max_bitrate_kbps is not None and (bitrate is None or bitrate > max_bitrate_kbps):
+                    continue
+                matches.append(song)
+            if duplicate:
+                incomplete_reason = "index_page_changed_or_repeated"
+                break
+            if len(songs) < page_size:
+                incomplete_reason = None
+                break
+
+        if sort != "relevance":
+            direction = -1 if sort == "bitrate_desc" else 1
+            matches.sort(key=lambda row: (
+                row["bitRate"] is None, direction * (row["bitRate"] or 0), row["id"],
+            ))
+        selected = matches[offset:offset + limit]
+        return {
+            "ok": True,
+            "query": query,
+            "evidence_source": "navidrome_index",
+            "path_kind": "index_record",
+            "results": selected,
+            "result_count": len(selected),
+            "indexed_match_count": len(matches),
+            "index_rows_observed": rows_observed,
+            "index_requests": requests,
+            "elapsed_seconds": round(time.monotonic() - start, 6),
+            "scope": "accessible_navidrome_index",
+            "partial": incomplete_reason is not None,
+            "incomplete_reason": incomplete_reason,
+            "index_snapshot": False,
+            "match_status": "found" if matches else ("inconclusive" if incomplete_reason else "not_found_in_index"),
+            "sort": sort,
+            "limit": limit,
+            "offset": offset,
+            "next_offset": offset + limit if len(matches) > offset + limit else None,
+        }
 
     def song_by_id(self, song_id: str) -> dict[str, Any]:
         try:

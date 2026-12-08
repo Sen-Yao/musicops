@@ -139,7 +139,7 @@ class Action:
 
     def descriptor(self, context: ActionContext) -> dict[str, Any]:
         row = self.contract_descriptor()
-        row["contract_digest"] = self.contract_digest()
+        row["contract_digest"] = hashlib.sha256(_canonical_json(row).encode("utf-8")).hexdigest()
         availability, reason = self.availability(context)
         row["availability"] = availability
         if reason:
@@ -186,18 +186,25 @@ class LibrarySearchInput(ActionInput):
         default="all",
         description="all returns every match. any returns one verified match for existence preflight and may stop early.",
     )
-    search_mode: Literal["exact_path", "filename", "text"] | None = Field(default=None, description="Exact path never scans; filename returns candidates only; text searches tags.")
+    search_mode: Literal["exact_path", "bounded", "filename", "text"] | None = Field(
+        default=None, description="Use bounded with title and artist to verify filename candidates. Text permits a recursive tag scan. Exact path checks one path."
+    )
+    max_tag_reads: int | None = Field(default=None, ge=1, le=100, description="Bounded mode tag-read budget, default 20.")
     include: list[Literal["lyrics_summary"]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_search_selector(self) -> LibrarySearchInput:
+        if self.max_tag_reads is not None and self.search_mode != "bounded":
+            raise ValueError("max_tag_reads_requires_bounded_search")
+        if self.search_mode == "bounded" and not ((self.title or "").strip() and (self.artist or "").strip()):
+            raise ValueError("bounded_search_requires_title_and_artist")
         if self.index_song_id is not None:
             if self.query is None and self.title is None and self.artist is None and self.search_mode is None:
                 return self
             raise ValueError("index_song_id_is_exclusive")
         if self.title is None and self.artist is None and self.query is not None:
             return self
-        if self.query is None and self.search_mode in (None, "text") and (self.title or "").strip() and (self.artist or "").strip():
+        if self.query is None and self.search_mode in (None, "text", "bounded") and (self.title or "").strip() and (self.artist or "").strip():
             return self
         raise ValueError("supply query or both title and artist")
 
@@ -244,9 +251,36 @@ class AlbumMetadataAuditInput(ActionInput):
     candidate_limit: int = Field(default=5, ge=1, le=20)
 
 
+class NavidromeTrackFilter(ActionInput):
+    suffix: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9]{1,12}$")
+    min_bitrate_kbps: int | None = Field(default=None, ge=1)
+    max_bitrate_kbps: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def check_range(self) -> NavidromeTrackFilter:
+        if self.suffix is None and self.min_bitrate_kbps is None and self.max_bitrate_kbps is None:
+            raise ValueError("index_filter_requires_a_constraint")
+        if self.min_bitrate_kbps is not None and self.max_bitrate_kbps is not None:
+            if self.min_bitrate_kbps > self.max_bitrate_kbps:
+                raise ValueError("index_bitrate_range_invalid")
+        return self
+
+
 class NavidromeSearchInput(ActionInput):
-    query: str = Field(min_length=1, max_length=500)
+    query: str | None = Field(default=None, min_length=1, max_length=500)
     limit: int = Field(default=20, ge=1, le=100)
+    audio: NavidromeTrackFilter | None = Field(default=None, description="Filter indexed audio format and bitrate. May be used without a text query.")
+    sort: Literal["relevance", "bitrate_asc", "bitrate_desc"] | None = None
+    offset: int | None = Field(default=None, ge=0, le=20000, description="Skip matches after filtering and sorting.")
+    max_index_rows: int | None = Field(default=None, ge=1, le=20000, description="Bound extended index enumeration. Default 10,000 rows.")
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> NavidromeSearchInput:
+        if not (self.query or "").strip() and self.audio is None and self.sort not in {"bitrate_asc", "bitrate_desc"}:
+            raise ValueError("index_search_requires_query_filter_or_bitrate_sort")
+        if self.query is not None and not self.query.strip():
+            raise ValueError("index_query_blank")
+        return self
 
 
 class NavidromeAlbumGroupExpectation(ActionInput):
@@ -668,10 +702,25 @@ class StagedImportPrepareInput(ActionInput):
     metadata_operation_id: str = Field(min_length=1, max_length=200)
     manifest_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
     provider_track_id: str = Field(min_length=1, max_length=200)
-    lyrics: StagedLyricsInput
+    lyrics: StagedLyricsInput | None = None
+    lyrics_source: FileLyricsSource | None = Field(default=None, description="Copy exact embedded text from the explicitly selected library file, in place of lyrics.")
+    cover_source: FileCoverSource | OperationCoverSource | None = Field(
+        default=None, discriminator="type", description="Use the specified cover instead of the optional manifest cover."
+    )
+    album_artist_override: str | None = Field(default=None, min_length=1, max_length=500, description="Explicit album artist for the staged tags; does not change the canonical manifest.")
     content_rating: Literal["explicit", "clean", "unknown"]
     content_rating_stt_operation_id: str = Field(default="", max_length=200)
     content_rating_reason: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def check_selected_resources(self) -> StagedImportPrepareInput:
+        if (self.lyrics is None) == (self.lyrics_source is None):
+            raise ValueError("staged_import_requires_lyrics_or_lyrics_source")
+        if self.album_artist_override is not None:
+            self.album_artist_override = self.album_artist_override.strip()
+            if not self.album_artist_override:
+                raise ValueError("album_artist_override_blank")
+        return self
 
 
 class StagedImportInput(ActionInput):
@@ -740,9 +789,12 @@ def _add_resources(model: BaseModel) -> list[tuple[str, str]]:
     return sorted(set(resources))
 
 
-def _prepare_import_resources(model: BaseModel) -> list[tuple[str, str]]:
-    temporary_file_id = str(getattr(model, "temporary_file_id", "") or "")
-    return [("read", f"temporary:{temporary_file_id}")] if temporary_file_id else []
+def _prepare_import_resources(model: StagedImportPrepareInput) -> list[tuple[str, str]]:
+    resources = {("read", f"temporary:{model.temporary_file_id}")}
+    for source in (model.cover_source, model.lyrics_source):
+        if source is not None and source.type == "library_file":
+            resources.add(("read", f"library:{source.file_path}"))
+    return sorted(resources)
 
 
 def _staged_import_resources(model: BaseModel) -> list[tuple[str, str]]:
@@ -801,6 +853,8 @@ def _library_search(context: ActionContext, _operation: OperationRecord, model: 
         kwargs.update(title=model.title, artist=model.artist)
     if model.search_mode is not None:
         kwargs["search_mode"] = model.search_mode
+    if model.max_tag_reads is not None:
+        kwargs["max_tag_reads"] = model.max_tag_reads
     return ActionResult(context.library_inspector.search_files(model.query or "", model.limit, model.max_scanned, **kwargs))
 
 
@@ -985,7 +1039,18 @@ def _audit_album_metadata(context: ActionContext, operation: OperationRecord, mo
 
 
 def _navidrome_search(context: ActionContext, _operation: OperationRecord, model: NavidromeSearchInput) -> ActionResult:
-    return ActionResult(_require_ok(context.navidrome_client.db_search_evidence(query=model.query, limit=model.limit), "navidrome_search_failed", retryable=True))
+    if all(value is None for value in (model.audio, model.sort, model.offset, model.max_index_rows)):
+        result = context.navidrome_client.db_search_evidence(query=model.query or "", limit=model.limit)
+    else:
+        audio = model.audio
+        result = context.navidrome_client.browse_songs(
+            query=model.query or "", suffix=audio.suffix.casefold() if audio and audio.suffix else None,
+            min_bitrate_kbps=audio.min_bitrate_kbps if audio else None,
+            max_bitrate_kbps=audio.max_bitrate_kbps if audio else None,
+            sort=model.sort or "relevance", limit=model.limit, offset=model.offset or 0,
+            max_index_rows=model.max_index_rows or 10000,
+        )
+    return ActionResult(_require_ok(result, "navidrome_search_failed", retryable=True))
 
 
 def _navidrome_verify(context: ActionContext, _operation: OperationRecord, model: NavidromeVerifyInput) -> ActionResult:
@@ -1633,7 +1698,7 @@ def _resolved_update_lyrics(context: ActionContext, item: LyricsUpdateItem) -> t
     if item.lyrics_source is None:
         text, digest = lyrics_for_existing_update(context, item)
         return text, digest, None
-    text, source = lyrics_resource(context, item)
+    text, source = lyrics_resource(context, item.lyrics_source, target_file_path=item.file_path)
     return text, source["sha256"], source
 
 
@@ -1723,7 +1788,7 @@ def _update_cover(context: ActionContext, operation: OperationRecord, model: Upd
             from musicops.resource_refs import cover_resource
 
             try:
-                cover_data, media_type, source = cover_resource(context, item)
+                cover_data, media_type, source = cover_resource(context, item.cover_source, target_file_path=item.file_path)
                 _check_bound_source(source, _preview_item(preview, index))
                 digest = source["sha256"]
             except ActionFailure as exc:
@@ -1847,7 +1912,9 @@ def build_mutation_preview(context: ActionContext, model: BaseModel, *, action: 
             if item.cover_source:
                 from musicops.resource_refs import cover_resource
 
-                _, media_type, source = cover_resource(context, item, validate_image=True)
+                _, media_type, source = cover_resource(
+                    context, item.cover_source, target_file_path=item.file_path, validate_image=True,
+                )
                 rows.append({
                     "file_path": item.file_path, "before": before, "resource_source": source,
                     "target": {"cover_sha256": source["sha256"], "media_type": media_type},
@@ -2002,8 +2069,9 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.search": {
         "summary": "Search server-side audio paths and metadata for an existing track before acquisition.",
         "preconditions": [
-            "Send title and artist separately for tag matching; directory/audio paths use exact lookup without a fallback. Explicit search_mode=text searches tags, filename returns bounded filename candidates, exact_path checks a specific relative path.",
+            "For a known recording send title and artist with search_mode=bounded to verify filename candidates, up to max_tag_reads. Use exact_path for a known relative path. Filename mode returns candidates only.",
             "Use match_mode any for one verified tag match or all to inspect alternatives. Filename candidates are discovery evidence; confirm identity with library.read before any mutation.",
+            "A bounded miss is inconclusive. For different filenames or exhaustive verification, explicitly choose search_mode=text with max_scanned. This can read tags from every file in the selected scope.",
             "For an indexed track use index_song_id alone to re-read the current record and check its path/identity. Missing paths produce bounded discovery candidates, never a verified mapping. A partial result, warning, or failed operation does not establish that the track is absent.",
         ],
         "dependencies": [],
@@ -2012,7 +2080,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "scanned_count, metadata_read_count, elapsed_seconds, partial, match_status, and warnings",
         ],
         "example": {
-            "input": {"title": "Example Song", "artist": "Example Artist", "match_mode": "any"},
+            "input": {"title": "Example Song", "artist": "Example Artist", "search_mode": "bounded", "match_mode": "any"},
             "request_id": "example-library-search-001",
             "note": "Fictitious read-only example",
         },
@@ -2053,13 +2121,19 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "navidrome.search": {
         "summary": "Search the Navidrome index for track identity and indexed audio quality.",
+        "preconditions": [
+            "Use query for text search. To discover audio candidates without a title, supply audio.suffix and/or min_bitrate_kbps/max_bitrate_kbps. sort=bitrate_asc or bitrate_desc uses song ID for ties; offset skips sorted results.",
+            "Filtering and sorting cover the rows observed under max_index_rows and a 15-second work budget. partial=true means more evidence may exist. Paging repeats a current, mutable index observation.",
+            "Use library.search with index_song_id and library.read to verify actual file identity and audio. An index miss does not establish disk absence.",
+        ],
         "returns": [
             "evidence_source=navidrome_index, path_kind=index_record. An indexed path may no longer exist on disk.",
             "results[].bitRate (kbps), samplingRate (Hz), bitDepth (bits per sample), suffix, size (bytes), duration (seconds), and path.",
             "Missing or invalid audio properties are null. Missing path remains an empty string.",
+            "For filtered results, indexed_match_count, partial, incomplete_reason, index_requests and next_offset describe the observed scope. GET the result with view=tracks for identity and audio fields only.",
         ],
         "example": {
-            "input": {"query": "Example Song Example Artist", "limit": 10},
+            "input": {"audio": {"suffix": "mp3", "max_bitrate_kbps": 192}, "sort": "bitrate_asc", "limit": 10},
             "request_id": "example-navidrome-search-001",
             "note": "Fictitious read-only example",
         },
@@ -2138,9 +2212,12 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "summary": "Create normalized staged bytes from one downloaded temporary audio file.",
         "preconditions": [
             "The download must be normalized_staged and its temporary source must still be available.",
+            "Supply exactly one of lyrics or lyrics_source. Use a library_file lyrics_source with a specific tag or hash when needed to preserve selected embedded text.",
             "For original lyrics, supply status=original and source_operation_id from lyrics.fetch; omit source_sha256 and translated_lines.",
             "For translated lyrics, supply status=translated, source_operation_id, canonical source_sha256 and translated_lines; source binding is verified.",
             "For translation_failed, unavailable or instrumental, provide a reason; translation_failed also requires the source Operation.",
+            "Optional cover_source replaces the manifest cover and must resolve to a valid image. Use the chosen source path and cover hash from library.read as needed. The original library file can remain in place during preparation.",
+            "Use album_artist_override only for the explicitly chosen staged album artist. The manifest digest and bound provider track remain the same.",
         ],
         "dependencies": ["Use temporary_file.id from download.fetch and the succeeded metadata.fetch manifest binding."],
         "returns": ["staged_file.id, target_file_path, staged hash, canonical metadata, and warnings"],

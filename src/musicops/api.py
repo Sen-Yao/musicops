@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from contextlib import asynccontextmanager
 import hashlib
@@ -10,11 +11,12 @@ import secrets
 import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from musicops.actions import (
     ActionContext,
@@ -26,11 +28,12 @@ from musicops.actions import (
     registry_digest,
 )
 from musicops.approval_renderer import render_approval_html
+from musicops.discovery import MAX_CONTRACTS, MAX_WAIT_SECONDS, discovery_view, service_guide
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
 from musicops.metadata_provider import MetadataProviderClient
 from musicops.navidrome import NavidromeClient
-from musicops.operation_types import OperationStatus
+from musicops.operation_types import OperationStatus, TERMINAL_OPERATION_STATUSES
 from musicops.provenance import verify_source_manifest
 from musicops.remote_stt import run_remote_clip_stt
 from musicops.resource_refs import cover_resource
@@ -149,8 +152,8 @@ def _normalized_input(action_name: str, validated: BaseModel) -> dict[str, Any]:
     normalized_input = validated.model_dump(
         mode="json",
         exclude_none=action_name in {
-            "library.search", "download.search", "library.album_diagnose", "library.update_cover",
-            "library.update_lyrics", "library.update_metadata",
+            "library.search", "navidrome.search", "download.search", "library.album_diagnose", "library.update_cover",
+            "library.update_lyrics", "library.update_metadata", "library.import.prepare",
         },
     )
     if action_name == "download.fetch":
@@ -204,12 +207,24 @@ def create_app(
     worker_id = f"worker-{uuid.uuid4().hex}"
     worker_stop = threading.Event()
     worker_thread: threading.Thread | None = None
+    event_loop: asyncio.AbstractEventLoop | None = None
+    observers: dict[str, set[asyncio.Event]] = {}
+
+    def notify_observers(operation_id: str) -> None:
+        for observer in observers.get(operation_id, ()):
+            observer.set()
+
+    def notify_from_worker(operation_id: str) -> None:
+        loop = event_loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(notify_observers, operation_id)
 
     def recover_expired() -> None:
         for operation in store.expired_running_operations():
             action = registry.get(operation.action)
             safe = bool(action and action.lease_recovery_safe and operation.attempts < operation.max_attempts)
             store.recover_expired(operation.id, safe_to_retry=safe)
+            notify_from_worker(operation.id)
 
     def execute_operation(operation: OperationRecord) -> None:
         action = registry.get(operation.action)
@@ -310,14 +325,18 @@ def create_app(
                 if operation is None:
                     worker_stop.wait(0.1)
                     continue
-                execute_operation(operation)
+                try:
+                    execute_operation(operation)
+                finally:
+                    notify_from_worker(operation.id)
             except Exception:
                 LOGGER.exception("worker_loop_failed", extra={"worker_id": worker_id})
                 worker_stop.wait(0.25)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        nonlocal worker_thread
+        nonlocal worker_thread, event_loop
+        event_loop = asyncio.get_running_loop()
         if start_worker:
             worker_thread = threading.Thread(target=worker_loop, name="musicops-operation-worker", daemon=True)
             worker_thread.start()
@@ -327,6 +346,7 @@ def create_app(
             worker_stop.set()
             if worker_thread is not None:
                 worker_thread.join(timeout=2)
+            event_loop = None
 
     app = FastAPI(title="musicops", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store = store
@@ -548,23 +568,53 @@ def create_app(
             },
         )
 
-    @app.get("/actions", dependencies=[Depends(_check_token(api_token))])
-    def actions(name: str | None = None, full: bool = False) -> Any:
-        if name is not None and name not in registry:
-            return JSONResponse(status_code=404, content={"ok": False, "detail": "action_not_found"})
-        names = [name] if name is not None else sorted(registry)
-        rows = [registry[action_name].effective_descriptor(context, mutation_mode, full=full) for action_name in names]
+    def build_info() -> dict[str, str]:
         return {
-            "ok": True,
-            "schema_digest": action_schema_digest,
-            "actions": rows,
-            "build": {
-                "git_commit": os.environ.get("MUSICOPS_BUILD_COMMIT", "unknown"),
-                "git_tree": os.environ.get("MUSICOPS_BUILD_TREE", "unknown"),
-                "built_at": os.environ.get("MUSICOPS_BUILD_TIME", "unknown"),
-                "source_manifest_sha256": expected_source_manifest or "unknown",
-                "image_id": os.environ.get("MUSICOPS_IMAGE_ID", "unknown"),
-            },
+            "git_commit": os.environ.get("MUSICOPS_BUILD_COMMIT", "unknown"),
+            "git_tree": os.environ.get("MUSICOPS_BUILD_TREE", "unknown"),
+            "built_at": os.environ.get("MUSICOPS_BUILD_TIME", "unknown"),
+            "source_manifest_sha256": expected_source_manifest or "unknown",
+            "image_id": os.environ.get("MUSICOPS_IMAGE_ID", "unknown"),
+        }
+
+    @app.get("/protocol", dependencies=[Depends(_check_token(api_token))])
+    def protocol() -> dict[str, Any]:
+        return service_guide(build_info(), action_schema_digest)
+
+    @app.get("/actions", dependencies=[Depends(_check_token(api_token))])
+    def actions(
+        name: str | None = None,
+        full: bool = False,
+        names: str | None = Query(default=None, max_length=2048),
+        view: Literal["catalog", "compact", "full"] | None = None,
+    ) -> Any:
+        if (names is not None and name is not None) or (full and view is not None and view != "full"):
+            raise HTTPException(status_code=422, detail="conflicting_discovery_parameters")
+        if names is not None:
+            selected = [item.strip() for item in names.split(",")]
+            if len(selected) > MAX_CONTRACTS:
+                raise HTTPException(status_code=422, detail="too_many_action_names")
+            if not all(selected) or len(selected) != len(set(selected)):
+                raise HTTPException(status_code=422, detail="invalid_action_names")
+            view = view or ("full" if full else "compact")
+        else:
+            selected = [name] if name is not None else sorted(registry)
+        unknown = [item for item in selected if item not in registry]
+        if unknown:
+            payload: dict[str, Any] = {"ok": False, "detail": "action_not_found"}
+            if names is not None:
+                payload["unknown"] = unknown
+            return JSONResponse(status_code=404, content=payload)
+        if view == "compact" and len(selected) > MAX_CONTRACTS:
+            raise HTTPException(status_code=422, detail="select_actions_for_compact")
+        rows = [
+            registry[item].effective_descriptor(context, mutation_mode, full=full or view is not None)
+            for item in selected
+        ]
+        if view is not None:
+            rows = [discovery_view(row, view) for row in rows]
+        return {
+            "ok": True, "schema_digest": action_schema_digest, "actions": rows, "build": build_info(),
         }
 
     @app.post("/operations", dependencies=[Depends(_check_token(api_token))])
@@ -649,31 +699,101 @@ def create_app(
         action: str = "",
         operation_status: str = Query(default="", alias="status"),
         limit: int = Query(default=100, ge=1, le=500),
+        request_id: str | None = Query(default=None, min_length=8, max_length=200),
     ) -> dict[str, Any]:
+        if request_id is not None:
+            row = store.get_operation_by_request_id(request_id)
+            matches = row is not None and (not action or row.action == action) and (
+                not operation_status or row.status == operation_status
+            )
+            return {"ok": True, "operations": [operation_payload(row)] if matches else []}
         rows = store.list_operations(action=action, status=operation_status, limit=limit)
         return {"ok": True, "operations": [operation_payload(row) for row in rows]}
 
-    @app.get("/operations/{operation_id}", dependencies=[Depends(_check_token(api_token))])
-    def get_operation(operation_id: str, full: bool = False) -> dict[str, Any]:
+    def observe_operation(operation_id: str) -> OperationRecord:
         operation = store.get_operation(operation_id)
         if operation is None:
             raise HTTPException(status_code=404, detail="operation_not_found")
-        return {"ok": True, "operation": operation_payload(operation, full=full)}
+        return operation
+
+    async def observe_until_terminal(request: Request, operation_id: str, wait_seconds: float) -> OperationRecord:
+        deadline = time.monotonic() + wait_seconds
+        changed = asyncio.Event()
+        subscribers = observers.setdefault(operation_id, set())
+        subscribers.add(changed)
+        try:
+            while True:
+                changed.clear()
+                operation = await run_in_threadpool(observe_operation, operation_id)
+                remaining = deadline - time.monotonic()
+                if operation.status in TERMINAL_OPERATION_STATUSES or remaining <= 0 or await request.is_disconnected():
+                    return operation
+                try:
+                    # Periodically observe the durable state even if a different process updated it.
+                    await asyncio.wait_for(changed.wait(), timeout=min(remaining, 2.0))
+                except TimeoutError:
+                    pass
+        finally:
+            subscribers.discard(changed)
+            if not subscribers:
+                observers.pop(operation_id, None)
+
+    def observed_payload(
+        operation: OperationRecord, full: bool, view: Literal["evidence", "status", "tracks"] | None,
+    ) -> dict[str, Any]:
+        payload = operation_payload(operation, full=full)
+        if view is not None:
+            payload.pop("input")
+            payload.pop("mutation_plan")
+        if view == "status":
+            payload.pop("result")
+        if view == "tracks":
+            if operation.action != "navidrome.search":
+                raise HTTPException(status_code=422, detail="tracks_view_requires_navidrome_search")
+            result = payload.get("result")
+            if isinstance(result, dict) and isinstance(result.get("results"), list):
+                fields = (
+                    "id", "title", "artist", "album", "albumId", "path", "suffix", "bitRate",
+                    "samplingRate", "bitDepth", "duration", "size",
+                )
+                result["results"] = [{key: row[key] for key in fields if key in row} for row in result["results"]]
+        return payload
+
+    @app.get("/operations/{operation_id}", dependencies=[Depends(_check_token(api_token))])
+    async def get_operation(
+        request: Request,
+        operation_id: str,
+        full: bool = False,
+        wait_seconds: float = Query(default=0, ge=0, le=MAX_WAIT_SECONDS),
+        view: Literal["evidence", "status", "tracks"] | None = None,
+    ) -> dict[str, Any]:
+        if full and view is not None:
+            raise HTTPException(status_code=422, detail="conflicting_operation_views")
+        operation = (
+            await observe_until_terminal(request, operation_id, wait_seconds)
+            if wait_seconds else await run_in_threadpool(observe_operation, operation_id)
+        )
+        payload = await run_in_threadpool(observed_payload, operation, full, view)
+        response = {"ok": True, "operation": payload}
+        if wait_seconds:
+            response["wait"] = {"timed_out": operation.status not in TERMINAL_OPERATION_STATUSES}
+        return response
 
     @app.post("/operations/{operation_id}/cancel", dependencies=[Depends(_check_token(api_token))])
-    def cancel_operation(operation_id: str) -> JSONResponse:
+    async def cancel_operation(operation_id: str) -> JSONResponse:
         try:
-            operation = store.cancel(operation_id)
+            operation = await run_in_threadpool(store.cancel, operation_id)
         except ValueError as exc:
             code = 404 if str(exc) == "operation_not_found" else 409
             return JSONResponse(status_code=code, content={"ok": False, "detail": str(exc)})
+        notify_observers(operation_id)
         cancel_requested = operation.status == OperationStatus.RUNNING.value
         return JSONResponse(
             status_code=202 if cancel_requested else 200,
             content={
                 "ok": True,
                 "cancel_requested": cancel_requested,
-                "operation": operation_payload(operation),
+                "operation": await run_in_threadpool(operation_payload, operation),
             },
         )
 
@@ -710,7 +830,7 @@ def create_app(
                     if not preview.get("resource_source"):
                         continue
                     if approval.action == "library.update_cover":
-                        data, media_type, source = cover_resource(context, item)
+                        data, media_type, source = cover_resource(context, item.cover_source, target_file_path=item.file_path)
                         _check_bound_source(source, preview)
                         encoded = base64.b64encode(data).decode("ascii")
                         preview["target"]["data_uri"] = f"data:{media_type};base64,{encoded}"

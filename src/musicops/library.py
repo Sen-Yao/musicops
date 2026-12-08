@@ -224,7 +224,8 @@ class LibraryInspector:
         match_mode: Literal["all", "any"] = "all",
         title: str | None = None,
         artist: str | None = None,
-        search_mode: Literal["exact_path", "filename", "text"] | None = None,
+        search_mode: Literal["exact_path", "bounded", "filename", "text"] | None = None,
+        max_tag_reads: int = 20,
     ) -> dict[str, Any]:
         started = perf_counter()
         query = (query or "").strip()
@@ -259,6 +260,9 @@ class LibraryInspector:
         scanned_count = 0
         metadata_read_count = 0
         metadata_error_count = 0
+        directory_count = 0
+        directory_entries_examined = 0
+        metadata_read_seconds = 0.0
         partial = False
         limit_reached = False
         excluded_directory_count = 0
@@ -309,15 +313,17 @@ class LibraryInspector:
                 }
 
         def iter_audio_paths():
-            nonlocal excluded_directory_count
+            nonlocal excluded_directory_count, directory_count, directory_entries_examined
             for directory, directories, filenames in os.walk(self.library_root, followlinks=False):
+                directory_count += 1
                 excluded_directory_count += sum(name in _SEARCH_EXCLUDED_DIRECTORIES for name in directories)
                 directories[:] = sorted(
                     name for name in directories if name not in _SEARCH_EXCLUDED_DIRECTORIES
                 )
                 for filename in sorted(filenames):
+                    directory_entries_examined += 1
                     path = Path(directory) / filename
-                    if path.is_file() and path.suffix.lower().lstrip(".") in _AUDIO_SUFFIXES:
+                    if path.suffix.lower().lstrip(".") in _AUDIO_SUFFIXES and path.is_file():
                         yield path
 
         paths = [exact_path] if exact_path is not None else iter_audio_paths()
@@ -325,9 +331,10 @@ class LibraryInspector:
             search_strategy = "exact_path"
 
         def read_evidence(path: Path) -> tuple[str, dict[str, Any]]:
-            nonlocal metadata_read_count, metadata_error_count
+            nonlocal metadata_read_count, metadata_error_count, metadata_read_seconds
             rel = path.relative_to(self.library_root).as_posix()
             metadata_read_count += 1
+            read_started = perf_counter()
             try:
                 evidence = self.evidence_for_file(rel, include={"metadata", "audio", *requested})
             except Exception as exc:
@@ -337,6 +344,8 @@ class LibraryInspector:
                     "detail": f"{rel}:{exc.__class__.__name__}",
                 })
                 return rel, {"ok": False, "exists": True, "metadata": {}, "warnings": []}
+            finally:
+                metadata_read_seconds += perf_counter() - read_started
             if evidence.get("ok") is False:
                 metadata_error_count += 1
             return rel, evidence
@@ -376,6 +385,9 @@ class LibraryInspector:
                 "scanned_count": scanned_count,
                 "metadata_read_count": metadata_read_count,
                 "metadata_error_count": metadata_error_count,
+                "metadata_read_seconds": round(metadata_read_seconds, 6),
+                "directory_count": directory_count,
+                "directory_entries_examined": directory_entries_examined,
                 "excluded_directory_count": excluded_directory_count,
                 "elapsed_seconds": round(perf_counter() - started, 6),
                 "search_strategy": search_strategy,
@@ -398,6 +410,37 @@ class LibraryInspector:
                 return all(_normalized_search_text(metadata.get(field)) == value for field, value in normalized_identity.items())
             values = [str(value) for value in metadata.values() if value not in (None, "")]
             return _matches_search_query([*paths, *values], query, match_mode=match_mode)
+
+        if search_mode == "bounded":
+            search_strategy = "bounded_filename_verified_tags"
+            for path in paths:
+                if scanned_count >= bounded_max_scanned:
+                    warnings.append({"code": "scan_budget_exhausted"})
+                    break
+                scanned_count += 1
+                rel = path.relative_to(self.library_root).as_posix()
+                if not is_filename_candidate(rel):
+                    continue
+                if metadata_read_count >= max_tag_reads:
+                    warnings.append({"code": "tag_read_budget_exhausted"})
+                    break
+                rel, evidence = read_evidence(path)
+                if evidence.get("ok") is False or not evidence.get("exists"):
+                    continue
+                if matches_metadata(evidence.get("metadata") or {}):
+                    results.append(build_result(path, rel, evidence))
+                    if match_mode == "any" or len(results) >= bounded_limit:
+                        break
+            partial = True
+            output = response(exhaustive=False)
+            output["scope"] = "verified_filename_candidates"
+            output["max_tag_reads"] = max_tag_reads
+            output["fallback"] = {
+                "search_mode": "text",
+                "reason": "Tracks without matching filenames were not checked.",
+                "max_scanned": bounded_max_scanned,
+            }
+            return output
 
         if search_mode == "filename":
             search_strategy = "filename_candidate_only"
