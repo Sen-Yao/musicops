@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from musicops.actions import ActionContext, ActionFailure, _canonical_json
+from musicops.navidrome import map_index_path
 from musicops.identity import identity_key, normalize_artist_identity
 from musicops.library import _image_mime_from_bytes, _safe_int, lyrics_text_format
 from musicops.store import OperationRecord
@@ -219,6 +220,12 @@ def _index_path(song: dict[str, Any]) -> str:
     return str(song.get("path") or "").replace(chr(92), "/")
 
 
+
+def _mapped_index_path(navidrome: Any, song: dict[str, Any]) -> tuple[str, str | None]:
+    root = getattr(getattr(navidrome, "config", None), "reported_music_root", "")
+    return map_index_path(_index_path(song), root)
+
+
 def _filename_keys(song: dict[str, Any]) -> set[str]:
     stem = PurePosixPath(_index_path(song)).stem
     without_number = re.sub(r"^\d+(?:-\d+)?\s+-\s+", "", stem)
@@ -227,7 +234,7 @@ def _filename_keys(song: dict[str, Any]) -> set[str]:
 
 def _directory_candidates(
     root: Path, pending: dict[str, dict[str, Any]],
-) -> tuple[dict[str, set[str]], int, bool]:
+) -> tuple[dict[str, set[str]], int, int, bool]:
     by_key: dict[str, set[str]] = {}
     directories = {root}
     for member, song in pending.items():
@@ -241,12 +248,14 @@ def _directory_candidates(
             directories.add(parent)
     candidates: dict[str, set[str]] = {member: set() for member in pending}
     entries = 0
+    directory_count = 0
     for directory in sorted(directories):
+        directory_count += 1
         try:
             for path in islice(directory.iterdir(), 10001 - entries):
                 entries += 1
                 if entries > 10000:
-                    return candidates, entries, True
+                    return candidates, entries, directory_count, True
                 stem = identity_key(path.stem)
                 keys = {stem}
                 keys.update(stem[:match.start()] for match in re.finditer(r" - ", stem))
@@ -258,8 +267,8 @@ def _directory_candidates(
                     if suffix and path.suffix.lower() == "." + str(suffix).lower():
                         candidates[member].add(path.relative_to(root).as_posix())
         except OSError:
-            return candidates, entries, True
-    return candidates, entries, False
+            return candidates, entries, directory_count, True
+    return candidates, entries, directory_count, False
 
 
 def _selected_search_rows(
@@ -296,6 +305,218 @@ def _selected_search_rows(
     return selected, issues, included != set(rows) or bool(excluded)
 
 
+
+def _read_checked_path(
+    library: Any,
+    path: str,
+    *,
+    include: set[str],
+    cache: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]],
+    budget: int,
+    size: int | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    try:
+        location = library.resolve_path(path)
+    except (OSError, RuntimeError):
+        return "invalid_path", None
+    if not location.get("ok"):
+        return "invalid_path", None
+    if not location.get("is_file"):
+        return "file_missing" if not location.get("exists") else "not_a_file", None
+    resolved = Path(location["resolved_path"])
+    relative = resolved.relative_to(library.library_root).as_posix()
+    try:
+        before = _file_version(resolved)
+        if size is not None and before[-1] != size:
+            return "file_size_changed", None
+        if relative not in cache:
+            if len(cache) >= budget:
+                return "tag_read_budget_exhausted", None
+            cache[relative] = before, library.evidence_for_file(relative, include=include)
+        previous, evidence = cache[relative]
+        if previous != before or _file_version(resolved) != before or library._resolve(path) != resolved:
+            return "file_changed_during_read", None
+    except (ActionFailure, OSError, RuntimeError, ValueError):
+        return "file_changed_during_read", None
+    if not evidence.get("ok") or not evidence.get("exists"):
+        return "file_unreadable", None
+    return "verified", {
+        **evidence,
+        "file_path": relative,
+        "file_identity": {"file_path": relative, "size_bytes": before[-1], "mtime_ns": before[3]},
+    }
+
+
+def _matches_index_file(song: dict[str, Any], evidence: dict[str, Any]) -> bool:
+    metadata = dict(evidence.get("metadata") or {})
+    if evidence.get("identity_artists"):
+        metadata["artist"] = "; ".join(evidence["identity_artists"])
+    return _identity_matches(song, metadata, index=True)
+
+
+def _index_record_changed(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+    identity = {**current, "track_number": current.get("track"), "disc_number": current.get("discNumber")}
+    return (
+        not _identity_matches(previous, identity, index=True)
+        or any(previous.get(key) and previous.get(key) != current.get(key) for key in ("size", "albumId", "suffix"))
+    )
+
+
+def read_library_track(context: ActionContext, model: Any) -> dict[str, Any]:
+    library = context.library_inspector
+    navidrome = context.navidrome_client
+    include = set(model.include)
+    cache: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]] = {}
+    result: dict[str, Any] = {
+        "ok": True, "evidence_source": "live_file", "scope": "exact_file",
+        "match_status": "inconclusive", "index_requests": 0, "directory_entries_examined": 0,
+        "directory_count": 0, "file_location_checks": 0,
+    }
+
+    def finish(status: str, evidence: dict[str, Any] | None = None) -> dict[str, Any]:
+        result["location_status"] = status
+        result["metadata_read_count"] = len(cache)
+        if evidence is not None:
+            projected = {key: value for key, value in evidence.items() if key not in {"identity_artists", "resolved_path"}}
+            if "metadata" not in include:
+                projected["metadata"] = {}
+                projected.pop("date_tags", None)
+            if "audio" not in include:
+                projected.pop("audio", None)
+                projected.pop("duration", None)
+            return {**projected, **result, "match_status": "found", "exists": True}
+        return {"exists": False if status == "file_missing" else None, **result}
+
+    def check(path: str, size: int | None = None) -> tuple[str, dict[str, Any] | None]:
+        result["file_location_checks"] += 1
+        return _read_checked_path(library, path, include=include | {"metadata", "audio", "identity_artists"},
+                                  cache=cache, budget=20, size=size)
+
+    path = model.file_path
+    song_id = model.index_song_id
+    if path is not None:
+        evidence = library.evidence_for_file(path, include=include)
+        if not evidence.get("ok"):
+            raise ActionFailure("library_read_failed", detail=evidence)
+        exists = evidence.get("exists", False)
+        return {
+            **evidence, **result, "file_location_checks": 1, "metadata_read_count": int(exists),
+            "match_status": "found" if exists else "not_found",
+            "location_status": "exact_path_exists" if exists else "exact_path_missing",
+        }
+    previous = None
+    if model.source is not None:
+        source = model.source
+        operation = succeeded_source(context, source.operation_id, {"library.search", "navidrome.search"})
+        indexed = operation.action == "navidrome.search"
+        rows = [
+            row for row in operation.result.get("results", [])
+            if isinstance(row, dict) and row.get("id" if indexed else "file_path") == source.member
+        ]
+        if len(rows) != 1:
+            raise ActionFailure("resource_search_member_unconfirmed", detail={"operation_id": operation.id})
+        previous = rows[0]
+        result["source_operation_id"] = operation.id
+        if indexed:
+            song_id = source.member
+        else:
+            if operation.result.get("search_strategy") == "filename_candidate_only":
+                raise ActionFailure("resource_search_member_unverified", detail={"operation_id": operation.id})
+            path = source.member
+
+    if path is not None and previous is not None:
+        size = previous.get("size_bytes")
+        if type(size) is not int or size <= 0:
+            return finish("size_evidence_missing")
+        status, evidence = check(path, size)
+        if evidence is not None:
+            stamp = previous.get("file_identity") or {}
+            if stamp.get("mtime_ns") is not None and stamp["mtime_ns"] != evidence["file_identity"]["mtime_ns"]:
+                return finish("search_member_file_changed")
+            if not _identity_matches(previous.get("metadata") or {}, evidence["metadata"], index=False):
+                return finish("file_identity_unconfirmed")
+        result["file_path"] = path
+        return finish(status, evidence)
+
+    result.update(scope="indexed_song_live_verification", index_song_id=song_id, index_requests=1)
+    lookup = navidrome.song_by_id(song_id)
+    if not lookup.get("ok"):
+        raise ActionFailure("navidrome_lookup_failed", retryable=True, detail={
+            "index_song_id": song_id, "reason": lookup.get("error_type"), "index_requests": 1,
+        })
+    song = lookup.get("song")
+    if song is None:
+        return finish("index_id_missing")
+    result["index_record"] = song
+    if song.get("id") != song_id or (previous is not None and _index_record_changed(previous, song)):
+        return finish("index_identity_changed")
+    size = song.get("size")
+    if type(size) is not int or size <= 0:
+        return finish("size_evidence_missing")
+
+    kind, candidate_path = _mapped_index_path(navidrome, song)
+    result["reported_path_kind"] = kind
+    status = kind
+    evidence = None
+    if candidate_path is not None:
+        status, evidence = check(candidate_path, size)
+        if evidence is not None and not _matches_index_file(song, evidence):
+            status, evidence = "file_identity_unconfirmed", None
+        if evidence is not None and kind == "reported_absolute":
+            result["location_method"] = "reported_real_path"
+            result["index_audio_comparison"] = _index_audio_comparison(song, evidence)
+            return finish("verified", evidence)
+        if status in {"invalid_path", "file_size_changed", "file_identity_unconfirmed", "file_changed_during_read", "file_unreadable"} and kind == "reported_absolute":
+            return finish(status)
+    if kind in {"invalid_index_path", "index_root_unmapped"} or status == "invalid_path":
+        return finish(status)
+    if status in {"file_unreadable", "file_changed_during_read"}:
+        return finish("candidate_read_incomplete")
+
+    candidates, entries, directories, limited = _directory_candidates(library.library_root, {song_id: {
+        **song, "path": candidate_path or "",
+    }})
+    result.update(directory_entries_examined=entries, directory_count=directories, directory_lookup_limited=limited)
+    if limited:
+        return finish("directory_lookup_incomplete")
+    matches = {evidence["file_path"]: evidence} if evidence is not None else {}
+    unresolved = False
+    for candidate in sorted(candidates[song_id] - {candidate_path}):
+        state, item = check(candidate, size)
+        if state == "tag_read_budget_exhausted":
+            return finish(state)
+        if item is not None and _matches_index_file(song, item):
+            matches[item["file_path"]] = item
+        if state in {"file_unreadable", "file_changed_during_read"}:
+            unresolved = True
+    result["verified_candidate_count"] = len(matches)
+    if len(matches) > 1:
+        return finish("ambiguous_local_files")
+    if unresolved:
+        return finish("candidate_read_incomplete")
+    if not matches:
+        return finish(status if status not in {"relative_or_virtual", "unreported"} else "local_file_unconfirmed")
+    result["location_method"] = "bounded_filename_size_and_tags"
+    evidence = next(iter(matches.values()))
+    result["index_audio_comparison"] = _index_audio_comparison(song, evidence)
+    return finish("verified", evidence)
+
+
+def _index_audio_comparison(song: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+    audio = evidence.get("audio") or {}
+    differences = []
+    compared = []
+    for indexed, live, value in (
+        ("bitRate", "bitrate_kbps", round(audio["bitrate_bps"] / 1000) if audio.get("bitrate_bps") else None),
+        ("samplingRate", "sample_rate_hz", audio.get("sample_rate_hz")),
+        ("bitDepth", "bit_depth", audio.get("bit_depth")),
+    ):
+        if song.get(indexed) is not None and value is not None:
+            compared.append(live)
+            if song[indexed] != value:
+                differences.append({"field": live, "indexed": song[indexed], "live_file": value})
+    return {"compared": compared, "differences": differences}
+
 def diagnose_search_collection(
     context: ActionContext, source: Any, *, max_scanned: int,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
@@ -316,41 +537,19 @@ def diagnose_search_collection(
     def file_match(path: str, snapshot: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         nonlocal location_checks
         location_checks += 1
-        try:
-            location = library.resolve_path(path)
-        except (OSError, RuntimeError):
-            return "invalid_path", None
-        if not location.get("ok"):
-            return "invalid_path", None
-        if not location.get("is_file"):
-            return "file_missing", None
         size = snapshot.get("size" if index else "size_bytes")
         if not isinstance(size, int) or size <= 0:
             return "size_evidence_missing", None
-        resolved = Path(location["resolved_path"])
-        try:
-            before = _file_version(resolved)
-            if before[-1] != size:
-                return "file_size_changed", None
-            relative = resolved.relative_to(library.library_root).as_posix()
-            if relative not in cached:
-                if len(cached) >= max_scanned:
-                    return "tag_read_budget_exhausted", None
-                cached[relative] = (
-                    before, library.evidence_for_file(relative, include={"metadata", "audio", "identity_artists"}),
-                )
-            version, evidence = cached[relative]
-            if version != before or _file_version(resolved) != before:
-                return "file_changed_during_read", None
-        except (ActionFailure, OSError, ValueError):
-            return "file_changed_during_read", None
-        identity = snapshot if index else snapshot.get("metadata") or {}
-        metadata = dict(evidence.get("metadata") or {})
-        if index and evidence.get("identity_artists"):
-            metadata["artist"] = "; ".join(evidence["identity_artists"])
-        if not evidence.get("ok") or not _identity_matches(identity, metadata, index=index):
-            return "file_identity_unconfirmed", None
-        return "verified", evidence
+        status, evidence = _read_checked_path(
+            library, path, include={"metadata", "audio", "identity_artists"},
+            cache=cached, budget=max_scanned, size=size,
+        )
+        if evidence is None:
+            return status, None
+        matched = _matches_index_file(snapshot, evidence) if index else _identity_matches(
+            snapshot.get("metadata") or {}, evidence["metadata"], index=False,
+        )
+        return ("verified", evidence) if matched else ("file_identity_unconfirmed", None)
 
     for member, row in selected.items():
         if index:
@@ -359,16 +558,18 @@ def diagnose_search_collection(
             if not lookup.get("ok") or not current:
                 issues.append({"member": member, "status": "index_id_missing" if lookup.get("ok") else "index_lookup_failed"})
                 continue
-            current_identity = {**current, "track_number": current.get("track"), "disc_number": current.get("discNumber")}
-            if (current.get("id") != member or not _identity_matches(row, current_identity, index=True)
-                    or (row.get("size") and row["size"] != current.get("size"))):
+            if current.get("id") != member or _index_record_changed(row, current):
                 issues.append({"member": member, "status": "index_identity_changed"})
                 continue
             if current.get("albumId"):
                 current_songs.append(current)
-            status, evidence = file_match(_index_path(current), current)
-            if status == "file_missing":
-                pending[member] = current
+            kind, mapped = _mapped_index_path(context.navidrome_client, current)
+            if mapped is None and kind != "unreported":
+                issues.append({"member": member, "status": kind})
+                continue
+            status, evidence = file_match(mapped, current) if mapped is not None else ("file_missing", None)
+            if kind == "relative_or_virtual" or status == "file_missing":
+                pending[member] = {**current, "path": mapped or ""}
                 continue
         else:
             status, evidence = file_match(member, row)
@@ -381,27 +582,31 @@ def diagnose_search_collection(
 
     lookup_limited = False
     if pending:
-        candidates, directory_entries, lookup_limited = _directory_candidates(library.library_root, pending)
+        candidates, directory_entries, _directory_count, lookup_limited = _directory_candidates(library.library_root, pending)
         for member, song in pending.items():
             if lookup_limited:
                 issues.append({"member": member, "status": "directory_lookup_incomplete"})
                 continue
             matches = {}
             budget_exhausted = False
+            unreadable = False
             for path in sorted(candidates[member]):
                 status, evidence = file_match(path, song)
                 if status == "tag_read_budget_exhausted":
                     budget_exhausted = True
                     break
+                if status in {"file_unreadable", "file_changed_during_read"}:
+                    unreadable = True
                 if evidence is not None:
                     matches[evidence["file_path"]] = evidence
-            if len(matches) == 1 and not budget_exhausted:
+            if len(matches) == 1 and not budget_exhausted and not unreadable:
                 path, evidence = next(iter(matches.items()))
                 verified[path] = evidence
                 observations.append({"member": member, "file_path": path, "method": "bounded_filename_size_and_tags"})
             else:
                 status = "ambiguous_local_files" if len(matches) > 1 else (
-                    "tag_read_budget_exhausted" if budget_exhausted else "local_file_unconfirmed"
+                    "tag_read_budget_exhausted" if budget_exhausted else
+                    "candidate_read_incomplete" if unreadable else "local_file_unconfirmed"
                 )
                 issues.append({"member": member, "status": status, "candidate_count": len(candidates[member])})
 

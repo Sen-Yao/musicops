@@ -152,7 +152,7 @@ def _normalized_input(action_name: str, validated: BaseModel) -> dict[str, Any]:
     normalized_input = validated.model_dump(
         mode="json",
         exclude_none=action_name in {
-            "library.search", "navidrome.search", "download.search", "library.album_diagnose", "library.update_cover",
+            "library.search", "library.read", "navidrome.search", "download.search", "library.album_diagnose", "library.update_cover",
             "library.update_lyrics", "library.update_metadata", "library.import.prepare",
         },
     )
@@ -753,7 +753,7 @@ def create_app(
             result = payload.get("result")
             if isinstance(result, dict) and isinstance(result.get("results"), list):
                 fields = (
-                    "id", "title", "artist", "album", "albumId", "path", "suffix", "bitRate",
+                    "id", "title", "artist", "album", "albumId", "path", "reported_path_kind", "suffix", "bitRate",
                     "samplingRate", "bitDepth", "duration", "size",
                 )
                 result["results"] = [{key: row[key] for key in fields if key in row} for row in result["results"]]

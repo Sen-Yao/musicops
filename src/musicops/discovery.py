@@ -21,10 +21,15 @@ def service_guide(build: dict[str, Any], schema_digest: str) -> dict[str, Any]:
         "purpose": "Discover, verify, acquire, and manage tracks using independent server-side actions.",
         "discovery": {
             "catalog": "/actions?view=catalog",
-            "compact": "/actions?names=library.search,library.read&view=compact",
+            "compact": "/actions?names=navidrome.search,library.read,library.search&view=compact",
             "full": "/actions?names=library.read&view=full",
             "max_selected_actions": MAX_CONTRACTS,
             "rule": "Read only the actions required for the task. Use full for nested schemas, advanced cases and validation.",
+        },
+        "library_evidence": {
+            "navidrome.search": "Indexed candidates and audio properties without reading files.",
+            "library.read": "Live evidence for one file by path or resource identity.",
+            "library.search": "Bounded filename-assisted location (scope=locate) or deliberate physical tag search (scope=complete).",
         },
         "submit": {
             "method": "POST",

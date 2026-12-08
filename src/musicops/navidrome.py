@@ -9,8 +9,10 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
+
+from musicops.identity import identity_key
 
 
 SUBSONIC_NS = "{http://subsonic.org/restapi}"
@@ -24,6 +26,7 @@ class NavidromeConfig:
     password: str = ""
     version: str = "1.16.1"
     client: str = "musicops"
+    reported_music_root: str = ""
 
     @classmethod
     def from_env(cls) -> "NavidromeConfig":
@@ -34,6 +37,7 @@ class NavidromeConfig:
             password=os.environ.get("NAVIDROME_PASSWORD", ""),
             version=os.environ.get("NAVIDROME_VERSION", "1.16.1"),
             client=os.environ.get("NAVIDROME_CLIENT", "musicops"),
+            reported_music_root=os.environ.get("NAVIDROME_REPORTED_MUSIC_ROOT", ""),
         )
 
 
@@ -96,6 +100,8 @@ class NavidromeClient:
         limit: int,
         offset: int,
         max_index_rows: int,
+        fields: dict[str, str] | None = None,
+        album_id: str | None = None,
     ) -> dict[str, Any]:
         """Read OpenSubsonic index pages with a row and time budget."""
         start = time.monotonic()
@@ -105,6 +111,8 @@ class NavidromeClient:
         rows_observed = 0
         requests = 0
         incomplete_reason = "index_row_budget"
+        qualifiers = {key: identity_key(value) for key, value in (fields or {}).items()}
+        term = query or next(iter((fields or {}).values()), "")
         while rows_observed < max_index_rows:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -113,17 +121,31 @@ class NavidromeClient:
             page_size = min(1000, max_index_rows - rows_observed)
             requests += 1
             try:
-                text = self._request_text("search3.view", {
-                    "query": query, "songCount": page_size, "songOffset": rows_observed,
-                    "artistCount": 0, "albumCount": 0,
-                }, timeout=remaining)
-                root = ET.fromstring(text)
-                result = root.find(f"./{SUBSONIC_NS}searchResult3")
-                if root.get("status") != "ok" or result is None:
-                    raise ValueError("navidrome_search_failed")
-                songs = result.findall(f"./{SUBSONIC_NS}song")
-                if len(songs) > page_size:
-                    raise ValueError("navidrome_page_limit_ignored")
+                if album_id is None:
+                    text = self._request_text("search3.view", {
+                        "query": term, "songCount": page_size, "songOffset": rows_observed,
+                        "artistCount": 0, "albumCount": 0,
+                    }, timeout=remaining)
+                    root = ET.fromstring(text)
+                    result = root.find(f"./{SUBSONIC_NS}searchResult3")
+                    if root.get("status") != "ok" or result is None:
+                        raise ValueError("navidrome_search_failed")
+                    songs = result.findall(f"./{SUBSONIC_NS}song")
+                    if len(songs) > page_size:
+                        raise ValueError("navidrome_page_limit_ignored")
+                    exhausted = len(songs) < page_size
+                else:
+                    root = ET.fromstring(self._request_text("getAlbum.view", {"id": album_id}, timeout=remaining))
+                    album = root.find(f"./{SUBSONIC_NS}album")
+                    error = root.find(f"./{SUBSONIC_NS}error")
+                    if root.get("status") == "failed" and error is not None and error.get("code") == "70":
+                        songs = []
+                    elif root.get("status") == "ok" and album is not None and album.get("id") == album_id:
+                        songs = album.findall(f"./{SUBSONIC_NS}song")
+                    else:
+                        raise ValueError("navidrome_album_lookup_failed")
+                    exhausted = len(songs) <= max_index_rows
+                    songs = songs[:max_index_rows]
             except (OSError, ET.ParseError, ValueError, RuntimeError) as exc:
                 if not rows_observed:
                     return {"ok": False, "error_type": type(exc).__name__, "index_requests": requests}
@@ -138,6 +160,8 @@ class NavidromeClient:
                     continue
                 seen.add(identifier)
                 song = _song_row(element)
+                if any(identity_key(song.get(key)) != value for key, value in qualifiers.items()):
+                    continue
                 bitrate = song["bitRate"]
                 if suffix is not None and str(song.get("suffix") or "").casefold() != suffix:
                     continue
@@ -149,8 +173,10 @@ class NavidromeClient:
             if duplicate:
                 incomplete_reason = "index_page_changed_or_repeated"
                 break
-            if len(songs) < page_size:
+            if exhausted:
                 incomplete_reason = None
+                break
+            if album_id is not None:
                 break
 
         if sort != "relevance":
@@ -162,6 +188,8 @@ class NavidromeClient:
         return {
             "ok": True,
             "query": query,
+            **({"fields": fields} if fields else {}),
+            **({"album_id": album_id} if album_id is not None else {}),
             "evidence_source": "navidrome_index",
             "path_kind": "index_record",
             "results": selected,
@@ -170,7 +198,8 @@ class NavidromeClient:
             "index_rows_observed": rows_observed,
             "index_requests": requests,
             "elapsed_seconds": round(time.monotonic() - start, 6),
-            "scope": "accessible_navidrome_index",
+            "scope": "indexed_album" if album_id is not None else "accessible_navidrome_index",
+            "index_coverage": "album_response" if album_id is not None else "search3_candidates",
             "partial": incomplete_reason is not None,
             "incomplete_reason": incomplete_reason,
             "index_snapshot": False,
@@ -363,11 +392,16 @@ class NavidromeClient:
         try:
             songs = self.search_songs(query, count=bounded_limit)
         except Exception as exc:
-            return {"ok": False, "error_type": exc.__class__.__name__, "detail": str(exc), "results": [], "result_count": 0, "limit": bounded_limit}
+            return {"ok": False, "error_type": exc.__class__.__name__, "results": [], "result_count": 0, "limit": bounded_limit, "index_requests": 1}
         return {
             "ok": True, "query": query, "limit": bounded_limit,
             "evidence_source": "navidrome_index", "path_kind": "index_record",
             "result_count": len(songs), "results": songs,
+            "index_requests": 1, "index_rows_observed": len(songs),
+            "scope": "accessible_navidrome_index", "index_coverage": "single_search3_page",
+            "partial": len(songs) >= bounded_limit, "index_snapshot": False,
+            "incomplete_reason": "single_page_limit" if len(songs) >= bounded_limit else None,
+            "match_status": "found" if songs else "not_found_in_index",
         }
 
     def path_evidence(
@@ -386,7 +420,12 @@ class NavidromeClient:
         search_query = (query or default_query).strip()
         evidence = self.db_search_evidence(search_query, limit=limit)
         results = evidence.get("results") or []
-        path_matched_rows = [row for row in results if str(row.get("path") or "") == expected_path]
+        path_matched_rows = []
+        for row in results:
+            reported = str(row.get("path") or "")
+            kind, relative = map_index_path(reported, self.config.reported_music_root)
+            if reported == expected_path or (kind == "reported_absolute" and relative == expected_path):
+                path_matched_rows.append(row)
         metadata_candidates = [row for row in results if _metadata_row_matches(row, expected)] if expected else []
         path_matched = bool(path_matched_rows)
         if match_strategy == "unique_metadata":
@@ -517,6 +556,7 @@ def _song_row(song: ET.Element) -> dict[str, Any]:
         "album": song.get("album") or "",
         "duration": _safe_int(song.get("duration")),
         "path": song.get("path") or "",
+        "reported_path_kind": _reported_path_kind(song.get("path")),
         "bitRate": _positive_int(song.get("bitRate")),
         "samplingRate": _positive_int(song.get("samplingRate")),
         "bitDepth": _positive_int(song.get("bitDepth")),
@@ -537,6 +577,29 @@ def _song_row(song: ET.Element) -> dict[str, Any]:
         "date": song.get("date") or "",
     }
 
+
+
+def _reported_path_kind(path: str | None) -> str:
+    if not path:
+        return "unreported"
+    kind, _ = map_index_path(path, "")
+    return "absolute" if kind == "index_root_unmapped" else kind
+
+
+def map_index_path(reported: str, configured_root: str) -> tuple[str, str | None]:
+    """Translate an explicitly paired Navidrome subtree to a portable library path."""
+    raw = reported.replace("\\", "/")
+    if not raw:
+        return "unreported", None
+    path = PurePosixPath(raw)
+    if "\x00" in raw or ".." in path.parts or PureWindowsPath(raw).drive or raw.startswith("//"):
+        return "invalid_index_path", None
+    if not path.is_absolute():
+        return "relative_or_virtual", path.as_posix()
+    root = PurePosixPath(configured_root or ".")
+    if not root.is_absolute() or root == PurePosixPath("/") or ".." in root.parts or root not in path.parents:
+        return "index_root_unmapped", None
+    return "reported_absolute", path.relative_to(root).as_posix()
 
 def _positive_int(value: Any) -> int | None:
     number = _safe_int(value)

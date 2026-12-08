@@ -226,6 +226,7 @@ class LibraryInspector:
         artist: str | None = None,
         search_mode: Literal["exact_path", "bounded", "filename", "text"] | None = None,
         max_tag_reads: int = 20,
+        scope: Literal["locate", "complete"] | None = None,
     ) -> dict[str, Any]:
         started = perf_counter()
         query = (query or "").strip()
@@ -267,6 +268,11 @@ class LibraryInspector:
         limit_reached = False
         excluded_directory_count = 0
         search_strategy = "recursive_metadata"
+        if scope is not None and not self.library_root.is_dir():
+            return {
+                "ok": False, "error_type": "library_root_unavailable", "match_status": "inconclusive",
+                "search_exhaustive": False, "partial": True, "results": [], "metadata_read_count": 0,
+            }
         if not self.library_root.exists() and search_mode not in ("exact_path", None):
             return {
                 "ok": True,
@@ -312,9 +318,17 @@ class LibraryInspector:
                     "match_mode": match_mode, "result_count": 0, "warnings": [], "results": [],
                 }
 
+        def record_walk_error(_error: OSError) -> None:
+            nonlocal partial
+            if not any(row["code"] == "directory_walk_incomplete" for row in warnings):
+                warnings.append({"code": "directory_walk_incomplete"})
+            partial = True
+
         def iter_audio_paths():
             nonlocal excluded_directory_count, directory_count, directory_entries_examined
-            for directory, directories, filenames in os.walk(self.library_root, followlinks=False):
+            for directory, directories, filenames in os.walk(
+                self.library_root, onerror=record_walk_error, followlinks=False,
+            ):
                 directory_count += 1
                 excluded_directory_count += sum(name in _SEARCH_EXCLUDED_DIRECTORIES for name in directories)
                 directories[:] = sorted(
@@ -323,8 +337,17 @@ class LibraryInspector:
                 for filename in sorted(filenames):
                     directory_entries_examined += 1
                     path = Path(directory) / filename
-                    if path.suffix.lower().lstrip(".") in _AUDIO_SUFFIXES and path.is_file():
-                        yield path
+                    if path.suffix.lower().lstrip(".") not in _AUDIO_SUFFIXES:
+                        continue
+                    try:
+                        if scope is not None and path.is_symlink():
+                            continue
+                        if path.is_file():
+                            yield path
+                        elif scope == "complete" and not path.is_symlink() and not path.exists():
+                            record_walk_error(FileNotFoundError())
+                    except OSError as exc:
+                        record_walk_error(exc)
 
         paths = [exact_path] if exact_path is not None else iter_audio_paths()
         if exact_path is not None:
@@ -346,13 +369,14 @@ class LibraryInspector:
                 return rel, {"ok": False, "exists": True, "metadata": {}, "warnings": []}
             finally:
                 metadata_read_seconds += perf_counter() - read_started
-            if evidence.get("ok") is False:
+            if evidence.get("ok") is False or evidence.get("exists") is False:
                 metadata_error_count += 1
             return rel, evidence
 
         def build_result(path: Path, rel: str, evidence: dict[str, Any]) -> dict[str, Any]:
             try:
-                size_bytes = path.stat().st_size
+                stat = path.stat()
+                size_bytes = stat.st_size
             except OSError:
                 size_bytes = None
                 warnings.append({"code": "file_stat_failed", "detail": rel})
@@ -364,14 +388,17 @@ class LibraryInspector:
                 "duration": evidence.get("duration"),
                 "warnings": evidence.get("warnings") or [],
             }
+            if scope is not None and size_bytes is not None:
+                result["file_identity"] = {"size_bytes": size_bytes, "mtime_ns": stat.st_mtime_ns}
             if "lyrics_summary" in requested:
                 result["lyrics"] = evidence.get("lyrics") or {"present": False, "length": 0, "line_count": 0}
             return result
 
         def response(*, exhaustive: bool) -> dict[str, Any]:
+            effective_partial = partial or (scope == "complete" and bool(limit_reached or metadata_error_count))
             if results:
                 match_status = "found"
-            elif partial or metadata_error_count:
+            elif effective_partial or metadata_error_count:
                 match_status = "inconclusive"
             else:
                 match_status = "not_found"
@@ -393,8 +420,9 @@ class LibraryInspector:
                 "search_strategy": search_strategy,
                 "result_count": len(results),
                 "match_status": match_status,
-                "search_exhaustive": exhaustive and not limit_reached,
-                "partial": partial,
+                "search_exhaustive": exhaustive and not limit_reached and not (scope == "complete" and metadata_error_count),
+                "partial": effective_partial,
+                **({"scope": "searchable_live_audio", "consistency": "live_walk_not_snapshot"} if scope == "complete" else {}),
                 "warnings": warnings,
                 "results": results,
             }
@@ -402,6 +430,8 @@ class LibraryInspector:
         def is_filename_candidate(rel: str) -> bool:
             if normalized_identity:
                 path_text = _normalized_search_text(rel)
+                if scope == "locate":
+                    return normalized_identity["title"] in _normalized_search_text(Path(rel).stem)
                 return all(value in path_text for value in normalized_identity.values())
             return _matches_search_query([rel], query, match_mode="any")
 
@@ -436,7 +466,7 @@ class LibraryInspector:
             output["scope"] = "verified_filename_candidates"
             output["max_tag_reads"] = max_tag_reads
             output["fallback"] = {
-                "search_mode": "text",
+                **({"scope": "complete"} if scope == "locate" else {"search_mode": "text"}),
                 "reason": "Tracks without matching filenames were not checked.",
                 "max_scanned": bounded_max_scanned,
             }
@@ -521,7 +551,7 @@ class LibraryInspector:
                 break
             rel, evidence = read_evidence(path)
             metadata = evidence.get("metadata") or {}
-            if evidence.get("ok") is False:
+            if evidence.get("ok") is False or (scope == "complete" and not evidence.get("exists")):
                 continue
             if exact_path is None and not matches_metadata(metadata, rel):
                 continue
