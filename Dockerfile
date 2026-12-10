@@ -45,7 +45,12 @@ ENV MUSICOPS_BUILD_COMMIT=${MUSICOPS_BUILD_COMMIT} \
     MUSICOPS_ACTION_SCHEMA_DIGEST=${MUSICOPS_ACTION_SCHEMA_DIGEST}
 
 LABEL org.opencontainers.image.source="https://github.com/Sen-Yao/musicops" \
-      org.opencontainers.image.revision="${MUSICOPS_BUILD_COMMIT}"
+      org.opencontainers.image.revision="${MUSICOPS_BUILD_COMMIT}" \
+      org.senyaolab.musicops.image-kind="application" \
+      org.senyaolab.musicops.git-commit="${MUSICOPS_BUILD_COMMIT}" \
+      org.senyaolab.musicops.git-tree="${MUSICOPS_BUILD_TREE}" \
+      org.senyaolab.musicops.action-schema-digest="${MUSICOPS_ACTION_SCHEMA_DIGEST}" \
+      org.senyaolab.musicops.source-manifest-sha256="${MUSICOPS_SOURCE_MANIFEST_SHA256}"
 
 RUN if [ -n "$MUSICOPS_SOURCE_MANIFEST_SHA256" ]; then \
       PYTHONPATH=/app/src python -m musicops.provenance verify --root /app --manifest /app/.musicops-source-manifest --expected-sha256 "$MUSICOPS_SOURCE_MANIFEST_SHA256"; \
