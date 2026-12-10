@@ -1128,7 +1128,7 @@ def _navidrome_verify(context: ActionContext, _operation: OperationRecord, model
             raise ActionFailure("navidrome_expectation_not_met", detail=payload, retryable=True)
         if model.expected_present and not payload.get("path_matched"):
             payload["verification_status"] = "not_visible"
-            raise ActionFailure("navidrome_not_visible", detail=payload, retryable=True)
+            raise ActionFailure("navidrome_expectation_not_met", detail=payload, retryable=True)
         if model.expected_present and payload.get("path_matched") and payload.get("metadata_matched") is False:
             payload["verification_status"] = "metadata_mismatch"
             raise ActionFailure("navidrome_metadata_mismatch", detail=payload, retryable=False)

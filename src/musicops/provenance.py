@@ -38,7 +38,7 @@ def source_manifest(root: str | Path) -> str:
 def write_source_manifest(root: str | Path, output: str | Path) -> dict[str, Any]:
     rendered = source_manifest(root)
     output_path = Path(output)
-    output_path.write_text(rendered, encoding="utf-8")
+    output_path.write_bytes(rendered.encode("utf-8"))
     return {
         "manifest_sha256": _sha256_bytes(rendered.encode("utf-8")),
         "file_count": len(rendered.splitlines()),

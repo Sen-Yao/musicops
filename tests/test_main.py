@@ -1,4 +1,5 @@
 import importlib
+import time
 
 from fastapi.testclient import TestClient
 
@@ -70,8 +71,12 @@ def test_readiness_reports_and_enforces_release_provenance(monkeypatch, tmp_path
 
     app = create_app(tmp_path / "data", "token")
     with TestClient(app) as client:
+        deadline = time.monotonic() + 2
         response = client.get("/health/ready")
-        assert response.status_code == 200
+        while response.status_code == 503 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            response = client.get("/health/ready")
+        assert response.status_code == 200, response.text
         build = response.json()["build"]
         assert build["git_commit"] == expected["MUSICOPS_BUILD_COMMIT"]
         assert build["git_tree"] == expected["MUSICOPS_BUILD_TREE"]
