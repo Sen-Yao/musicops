@@ -28,7 +28,7 @@ from musicops.actions import (
     registry_digest,
 )
 from musicops.approval_renderer import render_approval_html
-from musicops.discovery import MAX_CONTRACTS, MAX_WAIT_SECONDS, discovery_view, service_guide
+from musicops.discovery import MAX_CONTRACTS, MAX_WAIT_SECONDS, PROTOCOL_VERSION, discovery_view, service_guide
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
 from musicops.metadata_provider import MetadataProviderClient
@@ -354,6 +354,19 @@ def create_app(
     app.state.action_registry = registry
     app.state.worker_id = worker_id
     app.state.mutation_mode = mutation_mode
+
+    @app.get("/")
+    def service_discovery() -> dict[str, Any]:
+        return {
+            "service": "musicops",
+            "protocol_version": PROTOCOL_VERSION,
+            "authentication": {
+                "scheme": "Bearer",
+                "header": "Authorization",
+                "required_for": "all business and protocol discovery endpoints",
+            },
+            "discovery": {"method": "GET", "path": "/protocol", "authentication_required": True},
+        }
 
     def approval_payload(approval: Any, *, full: bool = False) -> dict[str, Any]:
         payload = approval.to_dict(include_input=full, full=full)

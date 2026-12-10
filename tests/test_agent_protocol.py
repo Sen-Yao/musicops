@@ -11,6 +11,18 @@ from musicops.api import create_app
 def test_progressive_discovery_and_legacy_contract_agree(tmp_path):
     app = create_app(tmp_path, TOKEN, start_worker=False)
     with TestClient(app) as client:
+        public = client.get("/")
+        assert public.status_code == 200
+        assert public.json() == {
+            "service": "musicops",
+            "protocol_version": "1",
+            "authentication": {
+                "scheme": "Bearer",
+                "header": "Authorization",
+                "required_for": "all business and protocol discovery endpoints",
+            },
+            "discovery": {"method": "GET", "path": "/protocol", "authentication_required": True},
+        }
         assert client.get("/protocol").status_code == 401
         guide = client.get("/protocol", headers=HEADERS).json()
         catalog = client.get(guide["discovery"]["catalog"], headers=HEADERS).json()
