@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from conftest import FakeLibrary, FakeNavidrome, HEADERS, TOKEN, submit, wait_for_operation
@@ -583,6 +584,51 @@ def test_navidrome_verify_enforces_expected_presence(tmp_path):
         assert present_operation["error"]["detail"]["verified"] is False
 
 
+@pytest.mark.parametrize(
+    ("evidence", "expected_present", "expected_status", "expected_error"),
+    [
+        (
+            {"matched": False, "path_matched": False, "path_status": "not_found"},
+            True,
+            "not_visible",
+            "navidrome_expectation_not_met",
+        ),
+        (
+            {"matched": False, "path_matched": True, "metadata_matched": False, "path_status": "matched"},
+            True,
+            "metadata_mismatch",
+            "navidrome_metadata_mismatch",
+        ),
+        (
+            {"matched": True, "path_matched": True, "metadata_matched": True, "path_status": "matched"},
+            False,
+            "actual_mismatch",
+            "navidrome_actual_mismatch",
+        ),
+    ],
+)
+def test_navidrome_verify_classifies_mismatches(
+    tmp_path, evidence, expected_present, expected_status, expected_error,
+):
+    class DetailedNavidrome(FakeNavidrome):
+        def path_evidence(self, **kwargs):
+            return {"ok": True, **evidence, **kwargs}
+
+    app = create_app(tmp_path, TOKEN, navidrome_client=DetailedNavidrome())
+    with TestClient(app) as client:
+        response = submit(
+            client,
+            "navidrome.verify",
+            {"file_path": "Artist/Album/Song.flac", "expected_present": expected_present},
+            f"navidrome-status-{expected_status}",
+        )
+        operation = wait_for_operation(client, response.json()["operation"]["operation_id"])
+
+    assert operation["status"] == "failed"
+    assert operation["error"]["code"] == expected_error
+    assert operation["error"]["detail"]["verification_status"] == expected_status
+
+
 def test_navidrome_verify_requires_metadata_for_unique_strategy(tmp_path):
     app = create_app(tmp_path, TOKEN, navidrome_client=FakeNavidrome())
     with TestClient(app) as client:
@@ -626,3 +672,4 @@ def test_navidrome_verify_never_treats_ambiguous_metadata_as_absent(tmp_path):
     assert operation["status"] == "failed"
     assert operation["error"]["code"] == "navidrome_metadata_ambiguous"
     assert operation["error"]["detail"]["verified"] is False
+    assert operation["error"]["detail"]["verification_status"] == "ambiguous"
