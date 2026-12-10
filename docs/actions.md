@@ -92,6 +92,14 @@ and attribution evidence, including candidates from an ambiguous batch.
 Declared duration and file size can yield an estimated average data rate.
 Actual encoding, sample rate and bit depth require file verification.
 
+The default observation describes default media. HQ, SQ, or Hi-Res evidence
+requires inspecting that exact displayed control. A search result or an
+unattributed button does not prove tier availability. `ambiguous_media` means
+the current candidate or returned media could not be attributed confidently.
+It does not invalidate other identity-supported candidates or songs.
+Navidrome results describe indexed state, while `library.read` inspects the
+current file.
+
 `download.fetch` uses the same binding and media attribution before
 transferring the file. Old first-page `audio_only` inputs can recover a
 matching versioned result from recent search operations. Use the explicit

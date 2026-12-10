@@ -25,6 +25,10 @@ def test_progressive_discovery_and_legacy_contract_agree(tmp_path):
         }
         assert client.get("/protocol").status_code == 401
         guide = client.get("/protocol", headers=HEADERS).json()
+        resource_semantics = guide["resource_semantics"]
+        assert "server revalidates source Operation, expiry" in resource_semantics["download_ref"]
+        assert "ambiguous_media leaves this candidate or media unconfirmed, not the whole task" in resource_semantics["vmomo_media"]
+        assert "do not establish current file contents" in resource_semantics["navidrome"]
         catalog = client.get(guide["discovery"]["catalog"], headers=HEADERS).json()
         assert len(catalog["actions"]) == 26
         assert all("input_schema" not in item and item["contract"] for item in catalog["actions"])

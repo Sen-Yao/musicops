@@ -34,7 +34,10 @@ def service_guide(build: dict[str, Any], schema_digest: str) -> dict[str, Any]:
         "resource_semantics": {
             "rule": "A selected resource reference carries its digest and available semantic attributes. Text, indexed evidence and verified file evidence remain distinct.",
             "lyrics": "library.read lyrics.choices exposes language and description when the source format provides them. Normalized staging reports preserved attributes and explicit conversion losses.",
-            "cover": "Explicit cover sources are validated by source, digest, MIME, signature and image decode. A rejected explicit source is not silently replaced.",
+            "cover": "Explicit cover sources are validated by source, digest, MIME, signature and image decode. Failures identify the validation stage, and a rejected explicit source is not silently replaced.",
+            "download_ref": "Pass the Operation ID of a successful download.fetch to library.import.prepare. While its payload and temporary file remain available, the server revalidates source Operation, expiry, file kind, digest and manifest binding. Conflicting explicit fields are rejected.",
+            "vmomo_media": "Search proves only that Vmomo listed a candidate. An unattributed quality control proves neither candidate nor tier availability. Default inspection observes default media. HQ, SQ or Hi-Res inspection requires its displayed control and reports media only when attributable. ambiguous_media leaves this candidate or media unconfirmed, not the whole task; another identity-supported candidate or song may be considered. Actual encoding, sample rate and bit depth require a verified audio file.",
+            "navidrome": "Navidrome search and visibility verification describe indexed state. They do not establish current file contents or audio properties. library.read provides live file evidence.",
         },
         "submit": {
             "method": "POST",
