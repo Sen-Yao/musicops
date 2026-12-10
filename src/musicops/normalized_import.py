@@ -14,7 +14,7 @@ from musicops.actions import ActionContext, ActionFailure, StagedLyricsInput, Vm
 from musicops.identity import compare_track_identities, identity_compatible as _identity_compatible
 from musicops.library import LibraryInspector
 from musicops.agent_translation import assemble_bilingual_lrc, validate_canonical_sha256
-from musicops.resource_refs import cover_resource, lyrics_resource
+from musicops.resource_refs import cover_resource, lyrics_resource, succeeded_source
 from musicops.store import OperationRecord
 from musicops.vmomo import file_facts
 
@@ -349,7 +349,34 @@ def _content_rating_for_staging(context: ActionContext, model: Any, *, source_re
     }
 
 
+def _resolve_download_ref(context: ActionContext, model: Any) -> Any:
+    if not model.download_ref:
+        return model
+    source = succeeded_source(context, model.download_ref, {"download.fetch"})
+    result = source.result or {}
+    temporary = result.get("temporary_file") or {}
+    derived = {
+        "temporary_file_id": str(temporary.get("id") or ""),
+        "metadata_operation_id": str(result.get("metadata_operation_id") or ""),
+        "manifest_sha256": str(result.get("manifest_sha256") or "").lower(),
+        "provider_track_id": str(result.get("provider_track_id") or ""),
+    }
+    if not all(derived.values()):
+        raise ActionFailure("download_reference_incomplete", detail={"operation_id": source.id})
+    record = context.store.get_temporary_file(derived["temporary_file_id"])
+    if record is None:
+        raise ActionFailure("download_reference_temporary_file_missing", detail={"operation_id": source.id})
+    if record.kind != "downloaded_audio" or record.source_operation_id != source.id:
+        raise ActionFailure("download_reference_binding_mismatch", detail={"operation_id": source.id, "temporary_file_id": record.id})
+    for field, expected in derived.items():
+        supplied = str(getattr(model, field) or "")
+        if supplied and supplied.lower() != expected.lower():
+            raise ActionFailure("download_reference_conflict", detail={"field": field, "operation_id": source.id})
+    return model.model_copy(update=derived)
+
+
 def prepare_staged_import(context: ActionContext, operation: OperationRecord, model: Any) -> dict[str, Any]:
+    model = _resolve_download_ref(context, model)
     source = context.store.get_temporary_file(model.temporary_file_id)
     if source is None:
         raise ActionFailure("temporary_file_not_found")
@@ -402,8 +429,14 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
             "line_count": len(lyrics.splitlines()),
             "source": lyrics_source,
         }
+        lyrics_semantics = {
+            key: lyrics_source.get(key)
+            for key in ("language", "description", "lyrics_type")
+            if lyrics_source.get(key) is not None
+        }
     else:
         lyrics, lyrics_audit = _lyrics_for_staging(context, model.lyrics, track=track)
+        lyrics_semantics = None
     content_rating = _content_rating_for_staging(context, model, source_record=source)
     cover_data = b""
     cover_media_type = ""
@@ -471,6 +504,7 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
         expected_source_sha256=source.sha256,
         metadata=canonical_metadata,
         lyrics=lyrics,
+        lyrics_semantics=lyrics_semantics,
         cover_data=cover_data,
         cover_media_type=cover_media_type,
     )

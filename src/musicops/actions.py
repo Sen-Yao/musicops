@@ -735,10 +735,11 @@ class StagedLyricsInput(ActionInput):
 
 
 class StagedImportPrepareInput(ActionInput):
-    temporary_file_id: str = Field(min_length=1, max_length=200)
-    metadata_operation_id: str = Field(min_length=1, max_length=200)
-    manifest_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
-    provider_track_id: str = Field(min_length=1, max_length=200)
+    temporary_file_id: str = Field(default="", max_length=200)
+    metadata_operation_id: str = Field(default="", max_length=200)
+    manifest_sha256: str = Field(default="", max_length=64)
+    provider_track_id: str = Field(default="", max_length=200)
+    download_ref: str | None = Field(default=None, min_length=1, max_length=200, description="Succeeded download.fetch Operation whose verified temporary file and bindings are reused.")
     lyrics: StagedLyricsInput | None = None
     lyrics_source: FileLyricsSource | None = Field(default=None, description="Copy exact embedded text from the explicitly selected library file, in place of lyrics.")
     cover_source: FileCoverSource | OperationCoverSource | None = Field(
@@ -751,6 +752,9 @@ class StagedImportPrepareInput(ActionInput):
 
     @model_validator(mode="after")
     def check_selected_resources(self) -> StagedImportPrepareInput:
+        if self.download_ref is None:
+            if not self.temporary_file_id or not self.metadata_operation_id or not self.provider_track_id or not re.fullmatch(r"[0-9a-fA-F]{64}", self.manifest_sha256):
+                raise ValueError("staged_import_requires_download_binding")
         if (self.lyrics is None) == (self.lyrics_source is None):
             raise ValueError("staged_import_requires_lyrics_or_lyrics_source")
         if self.album_artist_override is not None:
@@ -827,7 +831,11 @@ def _add_resources(model: BaseModel) -> list[tuple[str, str]]:
 
 
 def _prepare_import_resources(model: StagedImportPrepareInput) -> list[tuple[str, str]]:
-    resources = {("read", f"temporary:{model.temporary_file_id}")}
+    resources = set()
+    if model.temporary_file_id:
+        resources.add(("read", f"temporary:{model.temporary_file_id}"))
+    if model.download_ref:
+        resources.add(("read", f"operation:{model.download_ref}"))
     for source in (model.cover_source, model.lyrics_source):
         if source is not None and source.type == "library_file":
             resources.add(("read", f"library:{source.file_path}"))
@@ -1109,10 +1117,24 @@ def _navidrome_verify(context: ActionContext, _operation: OperationRecord, model
     payload["expected_present"] = model.expected_present
     if model.match_strategy == "unique_metadata" and payload.get("metadata_ambiguous"):
         payload["verified"] = False
+        payload["verification_status"] = "ambiguous"
         raise ActionFailure("navidrome_metadata_ambiguous", detail=payload, retryable=False)
     payload["verified"] = bool(payload.get("matched")) == model.expected_present
     if not payload["verified"]:
-        raise ActionFailure("navidrome_expectation_not_met", detail=payload, retryable=True)
+        # Preserve the legacy error for lightweight clients that return only
+        # matched. Full MusicOps evidence includes path_status and receives the
+        # more actionable classification below.
+        if "path_status" not in payload:
+            raise ActionFailure("navidrome_expectation_not_met", detail=payload, retryable=True)
+        if model.expected_present and not payload.get("path_matched"):
+            payload["verification_status"] = "not_visible"
+            raise ActionFailure("navidrome_not_visible", detail=payload, retryable=True)
+        if model.expected_present and payload.get("path_matched") and payload.get("metadata_matched") is False:
+            payload["verification_status"] = "metadata_mismatch"
+            raise ActionFailure("navidrome_metadata_mismatch", detail=payload, retryable=False)
+        payload["verification_status"] = "actual_mismatch"
+        raise ActionFailure("navidrome_actual_mismatch", detail=payload, retryable=False)
+    payload["verification_status"] = "verified"
     if model.expected_album_group is not None:
         expected = model.expected_album_group.model_dump(exclude_none=True)
         rows = payload["matched_rows"]
@@ -2187,7 +2209,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "With Report Real Path configured, a verified MusicOps relative path can match a mapped indexed path. Existing exact index paths and unique_metadata retain their meanings.",
             "expected_album_group reads getAlbum and requires a completed scan and a unique exact-path hit.",
         ],
-        "returns": ["Path match and optional album_group_evidence with expected and observed group properties and scan status."],
+        "returns": ["Path match and optional album_group_evidence with expected and observed group properties and scan status.", "verification_status distinguishes verified, not_visible, metadata_mismatch, actual_mismatch and ambiguous."],
     },
     "metadata.search": {
         "summary": "Find candidate canonical releases from configured metadata providers.",
@@ -2257,7 +2279,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.import.prepare": {
         "summary": "Create normalized staged bytes from one downloaded temporary audio file.",
         "preconditions": [
-            "The download must be normalized_staged and its temporary source must still be available.",
+            "The download must be normalized_staged and its temporary source must still be available. Supply download_ref from a succeeded download.fetch to reuse its verified temporary file and manifest binding, or provide the legacy explicit binding fields.",
             "Supply exactly one of lyrics or lyrics_source. Use a library_file lyrics_source with a specific tag or hash when needed to preserve selected embedded text.",
             "For original lyrics, supply status=original and source_operation_id from lyrics.fetch; omit source_sha256 and translated_lines.",
             "For translated lyrics, supply status=translated, source_operation_id, canonical source_sha256 and translated_lines; source binding is verified.",
@@ -2265,8 +2287,8 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "Optional cover_source replaces the manifest cover and must resolve to a valid image. Use the chosen source path and cover hash from library.read as needed. The original library file can remain in place during preparation.",
             "Use album_artist_override only for the explicitly chosen staged album artist. The manifest digest and bound provider track remain the same.",
         ],
-        "dependencies": ["Use temporary_file.id from download.fetch and the succeeded metadata.fetch manifest binding."],
-        "returns": ["staged_file.id, target_file_path, staged hash, canonical metadata, and warnings"],
+        "dependencies": ["download_ref is bound to one succeeded download.fetch Operation. The server rechecks its temporary-file kind, source operation, expiry, hash and metadata binding. Explicit fields that conflict with the reference are rejected."],
+        "returns": ["staged_file.id, target_file_path, staged hash, canonical metadata, resource semantics audit and warnings"],
         "example": {
             "input": {
                 "temporary_file_id": "temp_example", "metadata_operation_id": "op_example_metadata",

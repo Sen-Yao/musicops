@@ -449,6 +449,12 @@ class NavidromeClient:
             "metadata_matched": metadata_matched,
             "metadata_candidate_count": len(metadata_candidates),
             "metadata_ambiguous": len(metadata_candidates) > 1,
+            "path_status": "visible" if path_matched else "not_visible",
+            "metadata_status": (
+                "not_requested" if not expected else
+                "matched" if metadata_matched else
+                "ambiguous" if len(metadata_candidates) > 1 else "mismatch"
+            ),
             "match_type": match_type,
             "matched_rows": matched_rows,
             "evidence": evidence,

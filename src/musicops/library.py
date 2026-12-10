@@ -182,6 +182,12 @@ class LibraryInspector:
         return pictures[0]
 
     def embedded_lyrics(self, file_path: str, tag: str | None, expected_sha256: str | None) -> tuple[str, str]:
+        text, selected_tag, _ = self.embedded_lyrics_resource(file_path, tag, expected_sha256)
+        return text, selected_tag
+
+    def embedded_lyrics_resource(
+        self, file_path: str, tag: str | None, expected_sha256: str | None,
+    ) -> tuple[str, str, dict[str, Any]]:
         _, _, tags = self._embedded_resource_file(file_path)
         try:
             alternatives = _lyrics_tag_values(tags)
@@ -204,7 +210,8 @@ class LibraryInspector:
             raise ValueError("resource_lyrics_ambiguous")
         selected_tag, selected_text = alternatives[0]
         assert selected_text is not None
-        return selected_text, selected_tag
+        semantics = _lyrics_tag_semantics(tags, selected_tag)
+        return selected_text, selected_tag, semantics
 
     def _embedded_resource_file(self, file_path: str) -> tuple[Path, Any, Any]:
         path = self._resolve(file_path)
@@ -966,7 +973,8 @@ class LibraryInspector:
                 choices = []
             lyrics_info["choices"] = [
                 {"tag": tag, "sha256": _sha256_text(text) if text is not None else None,
-                 "format": lyrics_text_format(text) if text is not None else "unsupported"}
+                 "format": lyrics_text_format(text) if text is not None else "unsupported",
+                 **_lyrics_tag_semantics(tags, tag)}
                 for tag, text in choices
             ]
 
@@ -1100,6 +1108,7 @@ class LibraryInspector:
         expected_source_sha256: str,
         metadata: dict[str, Any],
         lyrics: str = "",
+        lyrics_semantics: dict[str, Any] | None = None,
         cover_data: bytes = b"",
         cover_media_type: str = "",
     ) -> dict[str, Any]:
@@ -1137,7 +1146,7 @@ class LibraryInspector:
             _clear_all_tags(temporary_path)
             _write_metadata_fields(temporary_path, normalized)
             if lyrics:
-                _write_lyrics_tag(temporary_path, lyrics)
+                _write_lyrics_tag(temporary_path, lyrics, lyrics_semantics)
             if cover_data:
                 _write_cover_tag(temporary_path, cover_data, cover_media_type)
 
@@ -1162,6 +1171,19 @@ class LibraryInspector:
                     "expected_sha256": _sha256_text(lyrics) if lyrics else "",
                     "actual_sha256": _sha256_text(actual_lyrics) if actual_lyrics else "",
                 }
+            lyrics_semantics_audit = {"requested": lyrics_semantics or {}, "preserved": {}, "losses": []}
+            if lyrics and lyrics_semantics:
+                choices = list((evidence.get("lyrics") or {}).get("choices") or [])
+                matching = [row for row in choices if row.get("sha256") == _sha256_text(lyrics)]
+                preserved = matching[0] if len(matching) == 1 else {}
+                lyrics_semantics_audit["preserved"] = {
+                    key: preserved.get(key) for key in ("language", "description", "lyrics_type") if key in preserved
+                }
+                suffix = source_path.suffix.lower()
+                for key in ("language", "description"):
+                    requested = lyrics_semantics.get(key)
+                    if requested is not None and preserved.get(key) != requested:
+                        lyrics_semantics_audit["losses"].append({"attribute": key, "requested": requested, "actual": preserved.get(key), "format": suffix})
             cover = evidence.get("cover") or {}
             expected_cover_sha256 = hashlib.sha256(cover_data).hexdigest() if cover_data else ""
             if bool(cover.get("present")) != bool(cover_data) or str(cover.get("sha256") or "") != expected_cover_sha256:
@@ -1189,6 +1211,7 @@ class LibraryInspector:
                     "sha256": _sha256_text(lyrics) if lyrics else "",
                     "length": len(lyrics),
                     "line_count": len(lyrics.splitlines()) if lyrics else 0,
+                    "semantics": lyrics_semantics_audit,
                 },
                 "cover": {
                     "status": "available" if cover_data else "unavailable",
@@ -1386,9 +1409,8 @@ class LibraryInspector:
         tag_verified = bool(after_full.get("exists") and text == lyrics)
         if verify_exact and after_full.get("exists"):
             try:
-                tag = {"mp3": "USLT::eng", "m4a": "\xa9lyr", "mp4": "\xa9lyr"}.get(resolved.suffix.lower()[1:], "lyrics")
                 _, _, tags = self._embedded_resource_file(file_path)
-                tag_verified = (tag, lyrics) in _lyrics_tag_values(tags)
+                tag_verified = any(text == lyrics for _, text in _lyrics_tag_values(tags))
             except Exception:
                 tag_verified = False
         after = _evidence_without_lyrics_text(after_full)
@@ -1658,6 +1680,21 @@ def _lyrics_tag_values(tags: Any) -> list[tuple[str, str | None]]:
     return values
 
 
+def _lyrics_tag_semantics(tags: Any, label: str) -> dict[str, Any]:
+    """Return bounded lyric tag attributes that a destination format can preserve."""
+    if not label.startswith("USLT:"):
+        return {"language": None, "description": None, "lyrics_type": "text"}
+    try:
+        frame = tags[label]
+        return {
+            "language": str(getattr(frame, "lang", "") or "") or None,
+            "description": str(getattr(frame, "desc", "") or "") or None,
+            "lyrics_type": "USLT",
+        }
+    except Exception:
+        return {"language": None, "description": None, "lyrics_type": "USLT"}
+
+
 def _safe_int(value: Any) -> int | None:
     try:
         if value is None or value == "":
@@ -1908,10 +1945,10 @@ def _tag_key_audit(path: Path) -> dict[str, Any]:
     }
 
 
-def _write_lyrics_tag(path: Path, lyrics: str) -> None:
+def _write_lyrics_tag(path: Path, lyrics: str, semantics: dict[str, Any] | None = None) -> None:
     suffix = path.suffix.lower()
     if suffix == ".mp3":
-        _write_mp3_lyrics(path, lyrics)
+        _write_mp3_lyrics(path, lyrics, semantics)
         return
     if suffix == ".flac":
         _write_flac_lyrics(path, lyrics)
@@ -1963,7 +2000,7 @@ def _write_cover_tag(path: Path, cover_data: bytes, media_type: str) -> None:
     raise ValueError(f"unsupported_audio_format:{suffix}")
 
 
-def _write_mp3_lyrics(path: Path, lyrics: str) -> None:
+def _write_mp3_lyrics(path: Path, lyrics: str, semantics: dict[str, Any] | None = None) -> None:
     if MutagenFile is None:
         raise RuntimeError("mutagen_writer_unavailable")
     audio = MutagenFile(path.as_posix(), easy=False)
@@ -1976,7 +2013,12 @@ def _write_mp3_lyrics(path: Path, lyrics: str) -> None:
     for key in list(audio.tags.keys()):
         if str(key).startswith("USLT"):
             del audio.tags[key]
-    audio.tags.add(USLT(encoding=3, lang="eng", desc="", text=lyrics))
+    semantics = semantics or {}
+    language = str(semantics.get("language") or "eng")
+    description = str(semantics.get("description") or "")
+    if len(language) != 3:
+        raise ValueError("lyrics_language_invalid")
+    audio.tags.add(USLT(encoding=3, lang=language, desc=description, text=lyrics))
     audio.save()
 
 

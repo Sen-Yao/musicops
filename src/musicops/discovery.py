@@ -31,6 +31,11 @@ def service_guide(build: dict[str, Any], schema_digest: str) -> dict[str, Any]:
             "library.read": "Live evidence for one file by path or resource identity.",
             "library.search": "Bounded filename-assisted location (scope=locate) or deliberate physical tag search (scope=complete).",
         },
+        "resource_semantics": {
+            "rule": "A selected resource reference carries its digest and available semantic attributes. Text, indexed evidence and verified file evidence remain distinct.",
+            "lyrics": "library.read lyrics.choices exposes language and description when the source format provides them. Normalized staging reports preserved attributes and explicit conversion losses.",
+            "cover": "Explicit cover sources are validated by source, digest, MIME, signature and image decode. A rejected explicit source is not silently replaced.",
+        },
         "submit": {
             "method": "POST",
             "path": "/operations",

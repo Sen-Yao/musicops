@@ -103,6 +103,14 @@ def _read_file_resource(context: ActionContext, source: str, target: str | None,
 def cover_resource(
     context: ActionContext, source: Any, *, target_file_path: str | None = None, validate_image: bool = False,
 ) -> tuple[bytes, str, dict[str, Any]]:
+    def cover_failure(code: str, *, stage: str, detail: dict[str, Any] | None = None, retryable: bool = False) -> None:
+        raise ActionFailure(
+            code,
+            detail={"failure_stage": stage, **(detail or {})},
+            retryable=retryable,
+            suggested_action=("Change the cover source or repair the source resource." if not retryable else "Retry after the source service recovers."),
+        )
+
     evidence = source.model_dump(exclude_none=True)
     if source.type == "library_file":
         (data, media_type), evidence["resolved_file_path"] = _read_file_resource(
@@ -114,21 +122,24 @@ def cover_resource(
         cover = operation.result.get("cover") or {}
         detail = {"operation_id": operation.id, "field": "cover"}
         if cover.get("status") != "available":
-            raise ActionFailure("resource_field_missing", detail=detail)
+            cover_failure("resource_field_missing", stage="source_missing", detail=detail)
         encoded = _payload(cover.get("cover_base64"), detail=detail)
         if len(encoded) > 20_000_000:
-            raise ActionFailure("resource_cover_too_large", detail=detail)
+            cover_failure("resource_cover_too_large", stage="base64_size", detail=detail)
         try:
             data = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError) as exc:
-            raise ActionFailure("resource_cover_invalid", detail=detail) from exc
+            cover_failure("resource_cover_invalid", stage="base64_decode", detail=detail)
         media_type = cover.get("media_type")
         if _digest(data) != cover.get("sha256"):
-            raise ActionFailure("resource_digest_mismatch", detail=detail)
+            cover_failure("resource_digest_mismatch", stage="digest", detail=detail)
     if len(data) > 15_000_000:
-        raise ActionFailure("resource_cover_too_large")
-    if media_type not in {"image/png", "image/jpeg"} or media_type != _image_mime_from_bytes(data):
-        raise ActionFailure("resource_cover_invalid")
+        cover_failure("resource_cover_too_large", stage="size")
+    detected_mime = _image_mime_from_bytes(data)
+    if media_type not in {"image/png", "image/jpeg"}:
+        cover_failure("resource_cover_invalid", stage="declared_mime", detail={"declared_media_type": media_type})
+    if media_type != detected_mime:
+        cover_failure("resource_cover_invalid", stage="signature", detail={"declared_media_type": media_type, "detected_media_type": detected_mime})
     if validate_image:
         try:
             subprocess.run(
@@ -137,7 +148,7 @@ def cover_resource(
                 input=data, capture_output=True, timeout=10, check=True,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise ActionFailure("resource_cover_invalid") from exc
+            cover_failure("resource_cover_invalid", stage="image_decode", detail={"decoder": "ffmpeg"})
     return data, media_type, {
         **evidence, "sha256": _digest(data), "media_type": media_type, "size": len(data),
     }
@@ -148,11 +159,12 @@ def lyrics_resource(
 ) -> tuple[str, dict[str, Any]]:
     evidence = source.model_dump(exclude_none=True)
     if source.type == "library_file":
-        (text, tag), evidence["resolved_file_path"] = _read_file_resource(
+        (text, tag, semantics), evidence["resolved_file_path"] = _read_file_resource(
             context, source.file_path, target_file_path,
-            lambda file: context.library_inspector.embedded_lyrics(file, source.tag, source.expected_sha256),
+            lambda file: context.library_inspector.embedded_lyrics_resource(file, source.tag, source.expected_sha256),
         )
         evidence["tag"] = tag
+        evidence.update(semantics)
         expected = source.expected_sha256
     else:
         op = succeeded_source(context, source.operation_id, {"lyrics.fetch"})
