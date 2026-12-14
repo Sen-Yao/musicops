@@ -100,13 +100,36 @@ It does not invalidate other identity-supported candidates or songs.
 Navidrome results describe indexed state, while `library.read` inspects the
 current file.
 
-`download.fetch` uses the same binding and media attribution before
-transferring the file. Old first-page `audio_only` inputs can recover a
-matching versioned result from recent search operations. Use the explicit
-search operation and candidate reference for later pages. Searches saved
-before this release need a fresh search. A timeout after a click can leave a
-response in flight. Read the operation evidence before submitting another
-interaction.
+When the selected media is acceptable, pass its `inspect_ref` to
+`download.fetch`. For example, the audio-only input is
+`{"operation_profile":"audio_only","inspect_ref":"<inspect operation ID>"}`.
+For normalized staging, send the reference with `metadata_operation_id`,
+`manifest_sha256` and `provider_track_id`. The reference binds the original
+search snapshot, candidate and exact selected tier. Conflicting selectors,
+album constraints and keywords fail before transfer. An observed button on
+default media cannot authorize a different tier.
+
+`inspect_ref_expires_at` is an upper bound in Unix seconds, limited by
+both Operation payloads and any known message expiry. Each transfer reads
+the selected message again. A renewed transport reference is valid when the
+message version matches. Edits, document replacement, deletion and expiry
+require fresh evidence. Expiry during transfer discards the partial file. The server never reclicks on reference failure.
+Older observations without a version require fresh inspection.
+
+Without a reference, provide `candidate_index`, `vmomo_quality` and a trusted
+search binding to request new media. Legacy first-page `audio_only` inputs
+can recover a recent versioned search by message ID. Later pages require
+the explicit search Operation and candidate reference.
+
+After an unresolved media click, the shared client defers new media clicks
+for 30 seconds. `provider_settling` leaves search and reference transfers
+available. Telegram wait errors yield `provider_rate_limited` across all
+Vmomo calls. These timers are local to the running client. Read
+`error.detail.retry_after_seconds` for the longer applicable wait.
+`blocked_before_io=true` indicates a refusal without a new interaction or
+timer extension. Review any earlier clicked failure before choosing further
+work. A new attempt requires a new request ID. Reuse the original ID only
+for transport recovery.
 
 ## Normalized Import
 

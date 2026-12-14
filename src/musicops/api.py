@@ -157,6 +157,8 @@ def _normalized_input(action_name: str, validated: BaseModel) -> dict[str, Any]:
         },
     )
     if action_name == "download.fetch":
+        if normalized_input["inspect_ref"] is None:
+            del normalized_input["inspect_ref"]
         if normalized_input["candidate_ref"] is None:
             del normalized_input["candidate_ref"]
         if not normalized_input["expected_album"]:

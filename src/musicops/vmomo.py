@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -53,6 +54,7 @@ class VmomoClient(Protocol):
         cancel_requested: CancelCheck | None = None,
         *,
         expected_media_version: str | None = None,
+        media_expires_at: float | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -78,6 +80,10 @@ def _safe_download_error(exc: Exception) -> dict[str, Any]:
 
 
 def _safe_provider_error(exc: Exception) -> dict[str, Any]:
+    # Telegram FLOOD_WAIT and SLOWMODE_WAIT carry a server-specified delay.
+    seconds = getattr(exc, "seconds", None)
+    if getattr(exc, "code", None) == 420 and isinstance(seconds, int):
+        return {"error": "provider_rate_limited", "error_type": type(exc).__name__, "wait_seconds": max(1, seconds)}
     if isinstance(exc, TimeoutError):
         return {"error": "provider_timeout", "error_type": exc.__class__.__name__}
     if isinstance(exc, OSError):
@@ -87,6 +93,15 @@ def _safe_provider_error(exc: Exception) -> dict[str, Any]:
             "errno": getattr(exc, "errno", None),
         }
     return {"error": "provider_exception", "error_type": exc.__class__.__name__}
+
+
+def media_matches_keywords(description: dict[str, Any], keywords: list[str] | tuple[str, ...]) -> bool:
+    terms = [word for word in keywords if word.strip()]
+    if not terms:
+        return True
+    fields = (*description["declared"].values(), description["file_info"]["file_name"])
+    text = identity_key(" ".join(str(value or "") for value in fields))
+    return any(identity_key(word) in text for word in terms)
 
 
 def safe_candidate_id(raw: Any, default_id: str) -> str:
@@ -154,6 +169,7 @@ class UnconfiguredVmomoClient:
         cancel_requested: CancelCheck | None = None,
         *,
         expected_media_version: str | None = None,
+        media_expires_at: float | None = None,
     ) -> dict[str, Any]:
         self._raise()
 
@@ -167,6 +183,7 @@ class TelethonVmomoClient:
     proxy: tuple[Any, ...] | None = None
     _lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _unsettled_until: float = field(default=0.0, init=False, repr=False, compare=False)
+    _rate_limited_until: float = field(default=0.0, init=False, repr=False, compare=False)
 
     _POLL_SECONDS = 0.5
     _SETTLE_SECONDS = 4.0
@@ -231,9 +248,44 @@ class TelethonVmomoClient:
             return "unavailable", "telegram_runtime_directory_not_writable"
         return "available", ""
 
-    def _run(self, coro):
+    def _run(self, operation, *, media_click: bool = False) -> dict[str, Any]:
+        # The lock spans admission, the entire interaction and the new deadlines.
+        # Rejected requests cannot generate replies or prolong either deadline.
         with self._lock:
-            return asyncio.run(coro)
+            now = time.monotonic()
+            blocked = None
+            if now < self._rate_limited_until:
+                blocked = "provider_rate_limited"
+            elif media_click and now < self._unsettled_until:
+                blocked = "provider_settling"
+            if blocked:
+                result = {
+                    "success": False, "error": blocked,
+                    "failure_stage": "provider_admission", "blocked_before_io": True,
+                }
+            else:
+                result = asyncio.run(operation())
+                if result.get("success"):
+                    return result
+                steps = result.get("interactions", {}).values()
+                if media_click and any(step.get("click_attempted") for step in steps) and result.get("error") not in {
+                    "quality_selection_unavailable", "stale_provider_control",
+                }:
+                    self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
+
+            now = time.monotonic()
+            rate_wait = max(0, math.ceil(self._rate_limited_until - now))
+            late_wait = max(0, math.ceil(self._unsettled_until - now)) if media_click else 0
+            if rate_wait or late_wait:
+                result.update(rate_limit_seconds=rate_wait, late_response_guard_seconds=late_wait,
+                              retry_after_seconds=max(rate_wait, late_wait))
+            return result
+
+    def _provider_error(self, exc: Exception) -> dict[str, Any]:
+        error = _safe_provider_error(exc)
+        if error["error"] == "provider_rate_limited":
+            self._rate_limited_until = max(self._rate_limited_until, time.monotonic() + error["wait_seconds"])
+        return error
 
     async def _client(self, *, interaction: bool = False):
         from telethon import TelegramClient  # type: ignore
@@ -241,7 +293,10 @@ class TelethonVmomoClient:
         # Telethon can retry a request or reconnect and resend it. The outcome
         # of a Bot callback with a lost ACK must be determined from observations.
         options = {"request_retries": 0, "raise_last_call_error": True, "auto_reconnect": False} if interaction else {}
-        client = TelegramClient(str(self.session_path), int(self.api_id), self.api_hash, proxy=self.proxy, **options)
+        client = TelegramClient(
+            str(self.session_path), int(self.api_id), self.api_hash,
+            proxy=self.proxy, flood_sleep_threshold=0, **options,
+        )
         await client.connect()
         if not await client.is_user_authorized():
             await client.disconnect()
@@ -295,6 +350,17 @@ class TelethonVmomoClient:
             document and str(getattr(document, "mime_type", "")).startswith("audio/")
             and not any(getattr(attr, "voice", False) for attr in document.attributes)
         )
+
+    @staticmethod
+    def _media_expiry(msg: Any) -> float | None:
+        # Self-destructing documents have no stable reuse interval.
+        if getattr(getattr(msg, "media", None), "ttl_seconds", None):
+            return 0.0
+        period = getattr(msg, "ttl_period", None)
+        if period:
+            date = getattr(msg, "date", None)
+            return date.timestamp() + period if hasattr(date, "timestamp") else 0.0
+        return None
 
     def _version(self, msg: Any) -> str:
         document = getattr(msg, "document", None)
@@ -483,10 +549,10 @@ class TelethonVmomoClient:
             try:
                 return await asyncio.wait_for(_search(), timeout=timeout)
             except Exception as exc:
-                error = _safe_provider_error(exc)
+                error = self._provider_error(exc)
                 return {"success": False, "query": query, "candidates": [], **error}
 
-        return self._run(_bounded_search())
+        return self._run(_bounded_search)
 
     def turn_page(
         self, page: dict[str, Any], direction: str, timeout: int = 90,
@@ -523,6 +589,8 @@ class TelethonVmomoClient:
                 )
                 if _cancelled(cancel_requested):
                     return fail("operation_cancelled")
+                if interaction.get("provider_error"):
+                    return fail(interaction["provider_error"]["error"])
                 if interaction.get("error"):
                     return fail("stale_provider_page")
                 if not interaction.get("observation_complete") or not pages:
@@ -539,10 +607,10 @@ class TelethonVmomoClient:
             try:
                 return await asyncio.wait_for(_turn(deadline), timeout=timeout)
             except Exception as exc:
-                diagnostic = _safe_provider_error(exc)
+                diagnostic = self._provider_error(exc)
                 return {**fail(diagnostic["error"]), "provider_error": diagnostic}
 
-        return self._run(_bounded_turn())
+        return self._run(_bounded_turn)
 
     async def _click_and_observe(
         self, client, source, position, deadline, interested, cancel_requested, interaction,
@@ -571,11 +639,10 @@ class TelethonVmomoClient:
                     type(exc).__name__ == "BotResponseTimeoutError"
                 ) else "failed"
                 interaction["callback_error_type"] = type(exc).__name__
+                diagnostic = self._provider_error(exc)
+                if diagnostic["error"] == "provider_rate_limited":
+                    interaction["provider_error"] = diagnostic
 
-        # An interrupted observation may leave a reply in flight. A subsequent
-        # interaction can only use explicitly associated replies during this period.
-        previous_unsettled_until = self._unsettled_until
-        self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
         click_task = asyncio.create_task(click())
         observed: dict[int, Any] = {}
         last_change = None
@@ -585,6 +652,8 @@ class TelethonVmomoClient:
         observation_deadline = deadline - min(0.25, max(0.0, (deadline - now) / 10))
         try:
             while time.monotonic() < observation_deadline and not _cancelled(cancel_requested):
+                if interaction.get("provider_error"):
+                    break
                 try:
                     recent = await asyncio.wait_for(
                         self._recent(client, source.id), timeout=max(0, observation_deadline - time.monotonic()),
@@ -617,11 +686,6 @@ class TelethonVmomoClient:
                 await asyncio.gather(click_task, return_exceptions=True)
                 interaction["callback_ack"] = "unobserved"
         interaction["observed_message_count"] = len(observed)
-        if interaction.get("observation_complete") and observed:
-            # A completed response has already had a quiet window.
-            self._unsettled_until = previous_unsettled_until
-        else:
-            self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
         return list(observed.values())
 
     @staticmethod
@@ -688,14 +752,15 @@ class TelethonVmomoClient:
             association = "source_edit" if msg.id == source.id else "reply_to_source" if direct else (
                 "unrelated_reply" if reply is not None else "new_unthreaded_message"
             )
-            haystack = identity_key(" ".join(str(value or "") for value in (*declared.values(), description["file_info"]["file_name"])))
-            keyword_match = not keywords or any(identity_key(word) in haystack for word in keywords)
+            keyword_match = media_matches_keywords(description, keywords)
             evidence.append({
                 **description,
                 "association": association,
                 "version": "edited_source" if msg.id == source.id else "new_message",
                 "identity_matches": identity_matches,
                 "album_matches": album_match if expected_album else None,
+                "direct_association_required": require_direct,
+                "keywords_match": keyword_match if keywords else None,
             })
             if association == "unrelated_reply" or identity_conflicts:
                 continue
@@ -763,7 +828,6 @@ class TelethonVmomoClient:
                 _emit_progress(on_progress, "candidate_selected", candidate=candidate, requested_quality=vmomo_quality)
                 position, _ = self._candidate_controls(page)[index]
                 same_name = bool(candidate["same_name_indexes"])
-                late_risk = time.monotonic() < self._unsettled_until
                 ordinary: dict[str, Any] = {}
                 result["interactions"] = {"candidate": ordinary}
                 messages = await self._click_and_observe(
@@ -773,12 +837,14 @@ class TelethonVmomoClient:
                 )
                 evidence, default, error = self._media_evidence(
                     messages, page, candidate, expected_album,
-                    require_direct=late_risk or ordinary.get("callback_ack") == "failed" or (same_name and not expected_album),
-                    keywords=tuple(word for word in keywords if word.strip()),
+                    require_direct=ordinary.get("callback_ack") == "failed" or (same_name and not expected_album),
+                    keywords=keywords,
                 )
                 result["default_media_candidates"] = evidence
                 if _cancelled(cancel_requested):
                     return fail("operation_cancelled", "media_wait")
+                if ordinary.get("provider_error"):
+                    return fail(ordinary["provider_error"]["error"], "candidate_click")
                 if ordinary.get("error"):
                     return fail("stale_candidate", "candidate_lookup")
 
@@ -800,7 +866,6 @@ class TelethonVmomoClient:
                 if not ordinary.get("observation_complete"):
                     return fail("provider_timeout" if not evidence else "ambiguous_media", "media_wait")
                 if default is None and (vmomo_quality == "default" or error != "media_timeout" or menu is None):
-                    self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
                     return fail(error, "media_wait")
 
                 selected = default
@@ -827,20 +892,21 @@ class TelethonVmomoClient:
                         quality_messages, menu, candidate,
                         expected_album or (self._album_claim(default) if default else ""),
                         require_direct=(
-                            late_risk or explicit.get("callback_ack") == "failed" or not default
+                            explicit.get("callback_ack") == "failed" or not default
                             or not (expected_album or self._album_claim(default))
                         ),
-                        keywords=tuple(word for word in keywords if word.strip()),
+                        keywords=keywords,
                     )
                     result["quality_media_candidates"] = evidence
                     if _cancelled(cancel_requested):
                         return fail("operation_cancelled", "media_wait")
+                    if explicit.get("provider_error"):
+                        return fail(explicit["provider_error"]["error"], "quality_selection")
                     if explicit.get("error"):
                         return fail(explicit["error"], "quality_selection")
                     if not explicit.get("observation_complete"):
                         return fail("provider_timeout" if not evidence else "ambiguous_media", "media_wait")
                     if selected is None:
-                        self._unsettled_until = time.monotonic() + self._LATE_RESPONSE_SECONDS
                         return fail(error, "media_wait")
 
                 quality["selected"] = vmomo_quality
@@ -851,7 +917,7 @@ class TelethonVmomoClient:
                 return {
                     **result,
                     "success": True, "media_msg_id": selected.id, "media_version": self._version(selected),
-                    "file_info": self._file_info(selected),
+                    "file_info": self._file_info(selected), "media_expires_at": self._media_expiry(selected),
                 }
             finally:
                 await client.disconnect()
@@ -863,10 +929,10 @@ class TelethonVmomoClient:
             try:
                 return await asyncio.wait_for(_request(deadline), timeout=timeout)
             except Exception as exc:
-                provider_error = _safe_provider_error(exc)
+                provider_error = self._provider_error(exc)
                 return {**fail(provider_error["error"], "provider_io"), "provider_error": provider_error}
 
-        return self._run(_bounded_request())
+        return self._run(_bounded_request, media_click=True)
 
     def stage_download(
         self,
@@ -879,6 +945,7 @@ class TelethonVmomoClient:
         cancel_requested: CancelCheck | None = None,
         *,
         expected_media_version: str | None = None,
+        media_expires_at: float | None = None,
     ) -> dict[str, Any]:
         async def _download():
             started_at = time.monotonic()
@@ -898,8 +965,13 @@ class TelethonVmomoClient:
                         "failure_stage": "media_download",
                         "media_msg_id": media_msg_id,
                     }
-                if expected_media_version is not None and self._version(msg) != expected_media_version:
+                if expected_media_version is not None and (
+                    not self._is_incoming(msg) or not self._is_audio_document(msg)
+                    or self._version(msg) != expected_media_version
+                ):
                     return {"success": False, "error": "stale_media", "failure_stage": "media_download"}
+                current_expiry = self._media_expiry(msg)
+                expires_at = min((when for when in (media_expires_at, current_expiry) if when is not None), default=None)
                 output_dir.mkdir(parents=True, exist_ok=True)
                 info = self._file_info(msg)
                 expected_size = int(info.get("size") or 0) or None
@@ -917,6 +989,8 @@ class TelethonVmomoClient:
                             "attempts": attempt - 1,
                             "errors": errors,
                         }
+                    if expires_at is not None and time.time() >= expires_at:
+                        return {"success": False, "error": "resource_expired", "failure_stage": "media_download"}
                     remaining_total = deadline - time.monotonic()
                     if remaining_total <= 0:
                         break
@@ -965,9 +1039,10 @@ class TelethonVmomoClient:
                                 remaining_attempt = attempt_deadline - time.monotonic()
                                 if remaining_attempt <= 0:
                                     raise TimeoutError()
-                                try:
-                                    chunk = await asyncio.wait_for(iterator.__anext__(), timeout=remaining_attempt)
-                                except StopAsyncIteration:
+                                chunk = await asyncio.wait_for(anext(iterator, None), timeout=remaining_attempt)
+                                if expires_at is not None and time.time() >= expires_at:
+                                    return {"success": False, "error": "resource_expired", "failure_stage": "media_download"}
+                                if chunk is None:
                                     break
                                 if not chunk:
                                     continue
@@ -1022,6 +1097,9 @@ class TelethonVmomoClient:
                             "file_info": info,
                         }
                     except Exception as exc:
+                        diagnostic = self._provider_error(exc)
+                        if diagnostic["error"] == "provider_rate_limited":
+                            return {"success": False, **diagnostic, "failure_stage": "media_download", "attempts": attempt}
                         partial_size = part_path.stat().st_size if part_path.exists() else 0
                         errors.append(
                             {
@@ -1079,7 +1157,9 @@ class TelethonVmomoClient:
             try:
                 return await asyncio.wait_for(_download(), timeout=max(0.001, remaining))
             except Exception as exc:
-                provider_error = _safe_provider_error(exc)
+                provider_error = self._provider_error(exc)
+                if provider_error["error"] == "provider_rate_limited":
+                    return {"success": False, **provider_error, "failure_stage": "media_download"}
                 error = "download_deadline_exceeded" if provider_error["error"] == "provider_timeout" else "download_failed"
                 return {
                     "success": False,
@@ -1095,4 +1175,4 @@ class TelethonVmomoClient:
                     ],
                 }
 
-        return self._run(_bounded_download())
+        return self._run(_bounded_download)

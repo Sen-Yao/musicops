@@ -19,7 +19,7 @@ from musicops.lyrics_provider import LyricsProviderClient
 from musicops.masked_lyrics import MASK_PATTERN, resolve_masked_lyrics
 from musicops.metadata_dates import RELEASE_DATE_DESCRIPTION, valid_release_date
 from musicops.store import MusicOpsStore, OperationRecord
-from musicops.vmomo import VmomoClient, file_facts
+from musicops.vmomo import VmomoClient, file_facts, media_matches_keywords
 
 
 Quality = Literal["fast", "balanced", "accurate"]
@@ -386,22 +386,31 @@ class DownloadInspectInput(ActionInput):
 
 
 class DownloadFetchInput(ActionInput):
+    model_config = ConfigDict(json_schema_extra={"anyOf": [
+        {"required": ["inspect_ref"], "properties": {"inspect_ref": {"type": "string"}}},
+        {"required": ["candidate_index", "vmomo_quality"],
+         "properties": {"candidate_index": {"type": "integer"}, "vmomo_quality": {"type": "string"}}},
+    ]})
+    inspect_ref: str | None = Field(
+        default=None, min_length=1, max_length=200,
+        description="Reuse the selected media of a succeeded download.inspect Operation. Derives search, candidate and tier. No Bot click or fallback.",
+    )
     search_msg_id: int | None = Field(
         default=None,
         gt=0,
-        description="Required only for audio_only. normalized_staged derives it from search_operation_id.",
+        description="Required for audio_only without inspect_ref. normalized_staged derives it from search_operation_id.",
     )
     search_operation_id: str = Field(
         default="",
         max_length=200,
-        description="Identifies the succeeded download.search operation. Required for normalized_staged, recommended for audio_only.",
+        description="Succeeded download.search Operation. Required for normalized_staged without inspect_ref.",
     )
-    candidate_index: int = Field(ge=1, le=100)
+    candidate_index: int | None = Field(default=None, ge=1, le=100, description="Required without inspect_ref.")
     candidate_ref: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$",
         description="Optional opaque candidate_ref from the specified search operation. Recommended for both profiles.",
     )
-    vmomo_quality: VmomoQuality
+    vmomo_quality: VmomoQuality | None = Field(default=None, description="Required without inspect_ref. Must match the inspected tier when supplied.")
     operation_profile: DownloadProfile = Field(
         default="normalized_staged",
         description="normalized_staged requires search and canonical metadata bindings; audio_only uses a trusted search result.",
@@ -426,17 +435,21 @@ class DownloadFetchInput(ActionInput):
 
     @model_validator(mode="after")
     def validate_download_binding(self) -> "DownloadFetchInput":
-        if self.candidate_ref and not self.search_operation_id:
+        if "inspect_ref" in self.model_fields_set and self.inspect_ref is None:
+            raise ValueError("inspect_ref_requires_operation_id")
+        if not self.inspect_ref and (self.candidate_index is None or self.vmomo_quality is None):
+            raise ValueError("download_requires_inspect_ref_or_candidate_and_quality")
+        if self.candidate_ref and not self.search_operation_id and not self.inspect_ref:
             raise ValueError("candidate_ref_requires_search_operation")
         if self.operation_profile == "normalized_staged":
             if self.search_msg_id is not None:
                 raise ValueError("normalized_download_uses_search_operation")
-            if not self.search_operation_id or not self.metadata_operation_id or not self.provider_track_id:
+            if not (self.search_operation_id or self.inspect_ref) or not self.metadata_operation_id or not self.provider_track_id:
                 raise ValueError("normalized_download_requires_search_and_metadata_binding")
             if not re.fullmatch(r"[0-9a-fA-F]{64}", self.manifest_sha256):
                 raise ValueError("normalized_download_manifest_sha256_required")
         elif self.operation_profile == "audio_only":
-            if self.search_msg_id is None:
+            if self.search_msg_id is None and not self.inspect_ref:
                 raise ValueError("audio_only_download_requires_search_msg_id")
             if self.metadata_operation_id or self.manifest_sha256 or self.provider_track_id:
                 raise ValueError("audio_only_download_cannot_use_normalized_binding")
@@ -1294,13 +1307,24 @@ def _download_observation_failure(result: dict[str, Any]) -> ActionFailure:
     code = str(result.get("error") or "download_candidate_failed")
     interacted = any(step.get("click_attempted") for step in result.get("interactions", {}).values())
     stale = code in {"candidate_binding_required", "stale_candidate", "stale_provider_control", "stale_provider_page"}
+    if stale:
+        suggestion = "Run a fresh download.search and use its candidate binding."
+    elif result.get("retry_after_seconds"):
+        suggestion = "Wait at least error.detail.retry_after_seconds before a new attempt."
+        if interacted:
+            suggestion += " Review the recorded evidence before any further click."
+        if not result.get("rate_limit_seconds"):
+            suggestion += " Existing inspect_ref transfers remain available during settling."
+    elif interacted:
+        suggestion = "Review the observed messages and operation outcome before requesting another click."
+    else:
+        suggestion = None
     return ActionFailure(
-        code,
-        detail=result,
-        retryable=not interacted and code in {"provider_connection_failed", "provider_timeout"},
-        suggested_action="Run a fresh download.search and use its candidate binding." if stale else (
-            "Review the observed messages and operation outcome before requesting another click." if interacted else None
-        ),
+        code, detail=result,
+        retryable=not interacted and code in {
+            "provider_connection_failed", "provider_timeout", "provider_settling", "provider_rate_limited",
+        },
+        suggested_action=suggestion,
     )
 
 
@@ -1327,13 +1351,67 @@ def _download_inspect(context: ActionContext, operation: OperationRecord, model:
         "audio_transferred": False,
         "audio_availability": "observed" if observed.get("success") is True else "unknown",
     }
-    result.pop("media_version", None)
     if observed.get("success") is not True:
         raise _download_observation_failure(result)
+    if result.get("media_version") and result.get("selected_media"):
+        search = _download_search_operation(context, model.search_operation_id)
+        expiry = min(operation.payload_expires_at, search.payload_expires_at)
+        if result.get("media_expires_at") is not None:
+            expiry = min(expiry, result["media_expires_at"])
+        result["inspect_ref_expires_at"] = expiry
+        if expiry > time.time():
+            result["inspect_ref"] = operation.id
     return ActionResult({"ok": True, **result})
 
 
+def _resolve_inspect_ref(
+    context: ActionContext, model: DownloadFetchInput,
+) -> tuple[DownloadFetchInput, dict[str, Any]]:
+    from musicops.resource_refs import succeeded_source
+
+    source = succeeded_source(context, model.inspect_ref, {"download.inspect"})
+    result = source.result or {}
+    candidate = result.get("candidate") or {}
+    media = result.get("selected_media") or {}
+    quality = result.get("quality_selection") or {}
+    expiry = result.get("inspect_ref_expires_at")
+    if not isinstance(expiry, (int, float)) or not re.fullmatch(r"[0-9a-f]{64}", result.get("media_version") or ""):
+        raise ActionFailure("inspect_reference_incomplete", suggested_action="Obtain a fresh attributable download.inspect result.")
+    if expiry <= time.time():
+        raise ActionFailure("resource_expired", detail={"operation_id": source.id},
+                            suggested_action="Inspect a current candidate again before fetching.")
+    derived = {
+        "search_operation_id": source.input.get("search_operation_id"),
+        "candidate_ref": source.input.get("candidate_ref"),
+        "candidate_index": candidate.get("index"),
+        "vmomo_quality": source.input.get("vmomo_quality"),
+    }
+    if model.operation_profile == "audio_only":
+        derived["search_msg_id"] = candidate.get("msg_id")
+    if (
+        not all(derived.values()) or result.get("inspect_ref") != source.id or result.get("provider") != "vmomo"
+        or (result.get("candidate_identity") or {}).get("snapshot") != candidate
+        or result.get("success") is not True or result.get("audio_availability") != "observed"
+        or not result.get("media_msg_id") or media.get("media_msg_id") != result["media_msg_id"]
+        or media.get("identity_matches") is not True
+        or result.get("search_operation_id") != derived["search_operation_id"]
+        or result.get("candidate_index") != derived["candidate_index"]
+        or result.get("search_msg_id") != candidate.get("msg_id")
+        or candidate.get("candidate_ref") != derived["candidate_ref"]
+        or quality.get("selected") != derived["vmomo_quality"]
+    ):
+        raise ActionFailure("inspect_reference_binding_mismatch", detail={"operation_id": source.id})
+    for field, expected in derived.items():
+        supplied = getattr(model, field)
+        if supplied not in (None, "") and supplied != expected:
+            raise ActionFailure("inspect_reference_conflict", detail={"field": field, "operation_id": source.id})
+    return model.model_copy(update=derived), result
+
+
 def _download_fetch(context: ActionContext, operation: OperationRecord, model: DownloadFetchInput) -> ActionResult:
+    inspected = None
+    if model.inspect_ref:
+        model, inspected = _resolve_inspect_ref(context, model)
     download_binding = _download_binding_for_fetch(context, model)
     search_msg_id = int((download_binding or {}).get("search_msg_id") or model.search_msg_id or 0)
     expected_candidate = download_binding["candidate"] if download_binding else _audio_only_candidate(context, model)
@@ -1358,7 +1436,7 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
 
     context.progress(
         operation.id,
-        "quality_selection",
+        "media_revalidation" if inspected else "quality_selection",
         search_msg_id=search_msg_id,
         candidate_index=model.candidate_index,
         requested_quality=model.vmomo_quality,
@@ -1367,17 +1445,30 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
         deadline_at=deadline_at,
         total_budget_seconds=model.timeout,
     )
-    requested = context.vmomo_client.request_media(
-        search_msg_id,
-        model.candidate_index,
-        model.vmomo_quality,
-        model.keywords,
-        timeout=max(1, int(deadline_monotonic - time.monotonic())),
-        on_progress=report_progress,
-        cancel_requested=lambda: context.store.is_cancel_requested(operation.id),
-        expected_candidate=expected_candidate,
-        expected_album=expected_album,
-    )
+    if inspected is not None:
+        from musicops.identity import identity_key
+
+        if inspected["candidate"] != expected_candidate:
+            raise ActionFailure("inspect_reference_binding_mismatch", detail={"operation_id": model.inspect_ref})
+        selected = inspected["selected_media"]
+        album = selected["declared"]["album"]
+        if expected_album and (not album or identity_key(expected_album) != identity_key(album)):
+            raise ActionFailure("inspect_reference_conflict", detail={"field": "expected_album", "operation_id": model.inspect_ref})
+        if not media_matches_keywords(selected, model.keywords):
+            raise ActionFailure("inspect_reference_conflict", detail={"field": "keywords", "operation_id": model.inspect_ref})
+        requested = inspected
+    else:
+        requested = context.vmomo_client.request_media(
+            search_msg_id,
+            model.candidate_index,
+            model.vmomo_quality,
+            model.keywords,
+            timeout=max(1, int(deadline_monotonic - time.monotonic())),
+            on_progress=report_progress,
+            cancel_requested=lambda: context.store.is_cancel_requested(operation.id),
+            expected_candidate=expected_candidate,
+            expected_album=expected_album,
+        )
     if requested.get("success") is False or requested.get("ok") is False:
         code = str(requested.get("error") or "download_candidate_failed")
         if code == "operation_cancelled":
@@ -1458,6 +1549,7 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
             on_progress=report_progress,
             cancel_requested=lambda: context.store.is_cancel_requested(operation.id),
             **({"expected_media_version": requested["media_version"]} if requested.get("media_version") else {}),
+            **({"media_expires_at": inspected["inspect_ref_expires_at"]} if inspected else {}),
         )
         if payload.get("success") is False or payload.get("ok") is False:
             error = str(payload.get("error") or "download_failed")
@@ -1475,8 +1567,14 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
                 "media_msg_id": media_msg_id,
             }
             code = "download_deadline_exceeded" if error == "download_deadline_exceeded" else "download_fetch_failed"
-            if error == "stale_media":
-                raise ActionFailure(error, detail=detail)
+            if error in {"stale_media", "media_message_not_found", "resource_expired"}:
+                raise ActionFailure(error, detail=detail, suggested_action="Inspect a current candidate again before fetching.")
+            if error == "provider_rate_limited":
+                if inspected:
+                    detail["inspect_ref"] = model.inspect_ref
+                else:
+                    detail["interactions"] = requested.get("interactions", {})
+                raise _download_observation_failure(detail)
             raise ActionFailure(code, detail=detail, retryable=False)
         path = Path(str(payload.get("file_path") or "")).resolve()
         root = context.temporary_dir.resolve()
@@ -1505,6 +1603,7 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
             source_operation_id=operation.id,
             metadata={
                 "provider": "vmomo",
+                **({"inspect_ref": model.inspect_ref} if inspected else {}),
                 "media_msg_id": media_msg_id,
                 "search_msg_id": search_msg_id,
                 "candidate_index": model.candidate_index,
@@ -1536,6 +1635,7 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
         "provider_labels": provider_labels,
         "quality_selection": quality_selection,
         "media_description": requested.get("selected_media"),
+        **({"inspect_ref": model.inspect_ref} if inspected else {}),
         "transfer": {
             "attempts": payload.get("attempts"),
             "attempts_total": model.retries + 1,
@@ -2253,10 +2353,11 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         ],
         "dependencies": ["Use the candidate_ref from the search operation for each inspection."],
         "returns": [
+            "For attributable reusable media, pass inspect_ref to download.fetch before inspect_ref_expires_at (Unix seconds).",
             "candidate_identity, quality_selection, interactions, and audio_transferred=false",
             "default_media_candidates, optional quality_media_candidates, and selected_media if attributable",
             "media file descriptors, declared duration sources and estimated average data rates; verified_audio is null",
-            "Structured failure detail preserves observed media and leaves availability unknown when attribution fails.",
+            "Attribution failure leaves availability unknown. Review error.detail, including retry_after_seconds, before any new interaction.",
         ],
         "side_effects": ["Clicks the Vmomo candidate and optionally one quality control. The Bot may send media messages."],
         "example": {
@@ -2266,19 +2367,22 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         },
     },
     "download.fetch": {
-        "summary": "Transfer one selected provider candidate into MusicOps temporary storage.",
+        "summary": "Transfer the exact inspected media by inspect_ref or request one bound candidate from Vmomo.",
         "preconditions": [
-            "Use a bound Vmomo search result; normalized_staged also requires the selected canonical metadata binding.",
-            "A pre-upgrade search result without a page version requires a fresh search.",
-            "Use download.inspect for observations without transferring the file.",
+            "Prefer inspect_ref from the accepted download.inspect result. It binds one exact document and tier. A displayed button alone cannot select a tier.",
+            "Without inspect_ref, supply candidate_index and vmomo_quality plus a versioned search binding. audio_only requires search_msg_id. normalized_staged requires search_operation_id.",
+            "normalized_staged always requires metadata_operation_id, manifest_sha256 and provider_track_id. The canonical album constrains selection unless expected_album is supplied.",
         ],
-        "side_effects": ["Clicks Vmomo controls and transfers attributable audio into MusicOps temporary storage."],
+        "side_effects": ["Transfers to temporary storage. Only the path without inspect_ref clicks Vmomo controls."],
         "dependencies": [
-            "download.search.operation_id",
-            "metadata.fetch.result.manifest_sha256",
-            "metadata.fetch.result.manifest.tracks[].provider_track_id",
+            "inspect_ref uses the original Operation and search snapshot. Conflicting selectors fail. Expired, deleted or changed media requires fresh inspection.",
+            "Wait for error.detail.retry_after_seconds on provider_settling or provider_rate_limited. Only the latter also blocks inspect_ref transfers.",
         ],
-        "returns": ["temporary_file.id, file hash, selected quality, candidate identity, and warnings"],
+        "returns": ["temporary_file.temporary_file_id, file hash, selected quality, media description and candidate identity"],
+        "example": {
+            "input": {"operation_profile": "audio_only", "inspect_ref": "example-inspect-operation"},
+            "request_id": "example-fetch-inspected",
+        },
     },
     "library.import.prepare": {
         "summary": "Create normalized staged bytes from one downloaded temporary audio file.",

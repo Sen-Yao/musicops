@@ -45,7 +45,7 @@ def test_legacy_download_operation_idempotency(tmp_path):
 
     app = create_app(tmp_path, TOKEN, start_worker=False, vmomo_client=Available())
     old_fetch = {"search_msg_id": 17, "candidate_index": 1, "vmomo_quality": "HQ", "operation_profile": "audio_only"}
-    normalized = DownloadFetchInput.model_validate(old_fetch).model_dump(exclude={"candidate_ref", "expected_album"})
+    normalized = DownloadFetchInput.model_validate(old_fetch).model_dump(exclude={"candidate_ref", "expected_album", "inspect_ref"})
     old_search = {"query": "Example query", "timeout": 90}
     cases = [
         ("download.fetch", old_fetch, normalized),
@@ -114,13 +114,15 @@ def test_action_catalog_is_authenticated_complete_and_manager_free(tmp_path):
         assert "quality" not in search_schema["properties"]
         assert "quality" not in fetch_schema["properties"]
         assert "media_msg_id" not in fetch_schema["properties"]
-        assert {"candidate_index", "vmomo_quality"} <= set(fetch_schema["required"])
+        assert [branch["required"] for branch in fetch_schema["anyOf"]] == [
+            ["inspect_ref"], ["candidate_index", "vmomo_quality"],
+        ]
         assert {"search_operation_id", "metadata_operation_id", "manifest_sha256", "provider_track_id"} <= set(fetch_schema["properties"])
         assert "identity_validation_operation_id" not in fetch_schema["properties"]
         assert "download.validate" not in by_name
         assert "Required for normalized_staged" in fetch_schema["properties"]["search_operation_id"]["description"]
         assert "derives it from search_operation_id" in fetch_schema["properties"]["search_msg_id"]["description"]
-        assert fetch_schema["properties"]["vmomo_quality"]["enum"] == ["default", "HQ", "SQ", "Hi-Res"]
+        assert fetch_schema["properties"]["vmomo_quality"]["anyOf"][0]["enum"] == ["default", "HQ", "SQ", "Hi-Res"]
         assert "Total download.fetch deadline" in fetch_schema["properties"]["timeout"]["description"]
         assert "additional media-transfer attempts" in fetch_schema["properties"]["retries"]["description"]
         assert by_name["download.fetch"]["operation_max_attempts"] == 1

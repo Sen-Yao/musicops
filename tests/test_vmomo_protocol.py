@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
+import time
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,6 +53,8 @@ class ReplayTelegram:
         self.on_search = []
         self.sent = []
         self.downloads = 0
+        self.reads = []
+        self.payload = b"fixture"
 
     def load(self, name):
         messages = []
@@ -104,6 +109,7 @@ class ReplayTelegram:
                 yield self.messages[message_id]
 
     async def get_messages(self, _bot, ids):
+        self.reads.append(ids)
         return self.messages.get(ids)
 
     async def disconnect(self):
@@ -111,7 +117,7 @@ class ReplayTelegram:
 
     async def iter_download(self, _media, **_kwargs):
         self.downloads += 1
-        yield b"fixture"
+        yield self.payload
 
 
 @pytest.fixture
@@ -224,8 +230,9 @@ def test_synthetic_unresolved_ack_protects_next_unthreaded_media(replay):
     telegram.messages[page.id] = page
     telegram.on_click[(page.id, page.buttons[0][0].text)] = [late]
     second = observe(provider, page)
-    assert second["error"] == "ambiguous_media"
-    assert len(telegram.clicks) == 2
+    assert second["error"] == "provider_settling"
+    assert second["blocked_before_io"] is True
+    assert len(telegram.clicks) == 1
     assert telegram.downloads == 0
 
 
@@ -441,8 +448,317 @@ def test_synthetic_telegram_client_does_not_retry_bot_mutations(tmp_path, monkey
     assert observed[0]["request_retries"] == 0
     assert observed[0]["auto_reconnect"] is False
     assert "request_retries" not in observed[1]
+    assert all(options["flood_sleep_threshold"] == 0 for options in observed)
 
 
 def test_synthetic_password_callback_is_not_selectable():
     protected = SimpleNamespace(data=b"fixture", button=SimpleNamespace(type=SimpleNamespace(requires_password=True)))
     assert TelethonVmomoClient._callback(protected) == b""
+
+
+@pytest.mark.parametrize("failure,code", [
+    ("timeout", "provider_timeout"), ("wrong_track", "media_identity_mismatch"),
+    ("multiple", "ambiguous_media"), ("quality_batch", "ambiguous_media"),
+])
+def test_failed_click_has_one_fixed_guard_across_operations(replay, monkeypatch, failure, code):
+    provider, telegram = replay
+    clock = SimpleNamespace(offset=0)
+    clock.monotonic = lambda: time.monotonic() + clock.offset
+    monkeypatch.setattr("musicops.vmomo.time", clock)
+    rows = telegram.load("p2-quality")
+    page, default, wrong, target, other = rows[5:10]
+    telegram.messages[page.id] = page
+    key = (page.id, page.buttons[0][0].text)
+    if failure == "wrong_track":
+        wrong.document.attributes[0].title = "Another song"
+        telegram.on_click[key] = [wrong]
+    elif failure == "multiple":
+        telegram.on_click[key] = [default, target]
+    elif failure == "quality_batch":
+        telegram.on_click[key] = [default]
+        telegram.on_click[(default.id, "SQ")] = [wrong, target, other]
+    first = observe(provider, page, "SQ" if failure == "quality_batch" else "default", timeout=0.2)
+    assert first["error"] == code
+    assert first["retry_after_seconds"] == 30
+    clicks = list(telegram.clicks)
+    reads = list(telegram.reads)
+    for seconds in (12, 24):
+        clock.offset = seconds
+        blocked = observe(provider, page)
+        assert blocked["error"] == "provider_settling"
+        assert blocked["retry_after_seconds"] == 30 - seconds
+        assert telegram.clicks == clicks and telegram.reads == reads
+    # A delayed document arrives inside the guard. It belongs to the next baseline.
+    late = copy.copy(default)
+    late.id = other.id + 1
+    telegram.messages[late.id] = late
+    fresh = copy.copy(default)
+    fresh.id = late.id + 1
+    telegram.on_click[key] = [fresh]
+    clock.offset = 31
+    recovered = observe(provider, page)
+    assert recovered["media_msg_id"] == fresh.id
+    assert recovered["selected_media"]["association"] == "new_unthreaded_message"
+    assert telegram.clicks == [*clicks, key]
+
+
+@pytest.mark.parametrize("delay", [7, 42])
+def test_flood_wait_is_shared_and_independent_of_late_guard(replay, tmp_path, monkeypatch, delay):
+    from telethon.errors import FloodWaitError
+
+    provider, telegram = replay
+    clock = SimpleNamespace(offset=0)
+    clock.monotonic = lambda: time.monotonic() + clock.offset
+    monkeypatch.setattr("musicops.vmomo.time", clock)
+    sent, page, media, *_ = telegram.load("p2-quality")
+    telegram.messages[page.id] = page
+    key = (page.id, page.buttons[0][0].text)
+    telegram.ack_errors[key] = FloodWaitError(request=None, capture=delay)
+    result = observe(provider, page)
+    assert result["error"] == "provider_rate_limited"
+    assert result["retry_after_seconds"] == max(30, delay)
+    assert result["rate_limit_seconds"] == delay
+    for denied in (provider.search(QUERY), provider.turn_page({}, "next"), provider.stage_download(media.id, tmp_path)):
+        assert denied["error"] == "provider_rate_limited"
+        assert denied["blocked_before_io"] and denied["retry_after_seconds"] == delay
+    assert telegram.sent == [] and telegram.downloads == 0
+    clock.offset = min(delay, 30) + 1
+    assert observe(provider, page)["error"] == ("provider_settling" if delay < 30 else "provider_rate_limited")
+    assert telegram.clicks == [key]
+    telegram.ack_errors.clear()
+    telegram.on_click[key] = [media]
+    clock.offset = max(30, delay) + 1
+    assert observe(provider, page)["success"]
+
+
+def _operation(client, action, body, request_id):
+    response = submit(client, action, body, request_id)
+    assert response.status_code in {200, 202}, response.text
+    return wait_for_operation(client, response.json()["operation"]["operation_id"])
+
+
+def _inspect(client, quality="default", album="JJ陆"):
+    search = _operation(client, "download.search", {"query": QUERY}, "continuity-search")
+    candidate = search["result"]["candidates"][0]
+    return _operation(client, "download.inspect", {
+        "search_operation_id": search["operation_id"], "candidate_ref": candidate["candidate_ref"],
+        "expected_album": album, "vmomo_quality": quality,
+    }, "continuity-inspect")
+
+
+@pytest.mark.parametrize("quality,offset", [("default", 0), ("HQ", 0), ("Hi-Res", 10)])
+def test_fetch_uses_only_the_inspected_document(replay, tmp_path, monkeypatch, quality, offset):
+    provider, telegram = replay
+    monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
+    sent, page, default, alternate = telegram.load("p2-quality")[offset:offset + 4]
+    telegram.on_search = [sent, page]
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [default]
+    telegram.on_click[(default.id, quality)] = [alternate]
+    selected = default if quality == "default" else alternate
+    selected.file.size = len(telegram.payload)
+    app = create_app(tmp_path, TOKEN, vmomo_client=provider)
+    with TestClient(app) as client:
+        inspection = _inspect(client, quality)
+        assert inspection["status"] == "succeeded", inspection
+        result = inspection["result"]
+        assert result["inspect_ref"] == inspection["operation_id"]
+        assert result["inspect_ref_expires_at"] > time.time()
+        assert len(telegram.clicks) == (1 if quality == "default" else 2)
+        clicks = list(telegram.clicks)
+        # The Bot page has since disappeared. A fresh transport reference is safe.
+        telegram.messages.pop(page.id)
+        selected.document.file_reference = b"renewed"
+        telegram.reads.clear()
+        provider._unsettled_until = time.monotonic() + 30
+        inputs = {"inspect_ref": result["inspect_ref"], "operation_profile": "audio_only"}
+        fetched = _operation(client, "download.fetch", inputs, "continuity-fetch")
+        assert fetched["status"] == "succeeded", fetched
+        assert fetched["result"]["media_description"] == result["selected_media"]
+        temp = fetched["result"]["temporary_file"]
+        assert temp["metadata"]["media_msg_id"] == selected.id
+        assert temp["metadata"]["inspect_ref"] == result["inspect_ref"]
+        assert temp["sha256"] == hashlib.sha256(telegram.payload).hexdigest()
+        replayed = _operation(client, "download.fetch", inputs, "continuity-fetch")
+        assert replayed["operation_id"] == fetched["operation_id"]
+    assert telegram.clicks == clicks and telegram.reads == [selected.id] and telegram.downloads == 1
+
+
+def test_fetch_rejects_conflicts_edits_and_expiry_without_reclicking(replay, tmp_path, monkeypatch):
+    provider, telegram = replay
+    monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
+    sent, page, media, *_ = telegram.load("p2-quality")
+    telegram.on_search = [sent, page]
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [media]
+    app = create_app(tmp_path, TOKEN, vmomo_client=provider)
+    with TestClient(app) as client:
+        result = _inspect(client)["result"]
+        body = {"inspect_ref": result["inspect_ref"], "operation_profile": "audio_only"}
+        telegram.reads.clear()
+        for field, value in {
+            "search_operation_id": "another", "candidate_index": 2, "candidate_ref": "a" * 64,
+            "search_msg_id": page.id + 1, "vmomo_quality": "SQ", "expected_album": "Other",
+            "keywords": ["no such artist"],
+        }.items():
+            error = _operation(client, "download.fetch", {**body, field: value}, f"reject-{field}")["error"]
+            assert error["code"] == "inspect_reference_conflict" and error["detail"]["field"] == field
+        wrong_source = {**body, "inspect_ref": result["search_operation_id"]}
+        assert _operation(client, "download.fetch", wrong_source, "wrong-source")["error"]["code"] == "resource_operation_type_mismatch"
+        assert not telegram.reads
+        for field, value in (("edit_date", "edited"), ("sender_id", 1001), ("out", True), ("message", "Changed")):
+            changed = copy.copy(media)
+            setattr(changed, field, value)
+            telegram.messages[media.id] = changed
+            assert _operation(client, "download.fetch", body, f"edit-{field}")["error"]["code"] == "stale_media"
+        telegram.messages[media.id] = media
+        media.document.id += 1
+        assert _operation(client, "download.fetch", body, "changed-doc")["error"]["code"] == "stale_media"
+        media.document.id -= 1
+        media.media.ttl_seconds = 1
+        assert _operation(client, "download.fetch", body, "self-destruct")["error"]["code"] == "resource_expired"
+        telegram.messages.pop(media.id)
+        assert _operation(client, "download.fetch", body, "deleted-doc")["error"]["code"] == "media_message_not_found"
+        telegram.reads.clear()
+        with app.state.store._connect() as db:
+            db.execute("UPDATE operations SET payload_expires_at=0 WHERE id=?", (body["inspect_ref"],))
+        assert _operation(client, "download.fetch", body, "expired-ref")["error"]["code"] == "resource_expired"
+        assert not telegram.reads
+    assert len(telegram.clicks) == 1 and telegram.downloads == 0
+
+
+def test_message_expiring_during_transfer_is_not_staged(replay, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    provider, telegram = replay
+    monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
+    sent, page, media, *_ = telegram.load("p2-quality")
+    media.date = datetime.now(timezone.utc)
+    media.ttl_period = 60
+    media.file.size = len(telegram.payload)
+    telegram.on_search = [sent, page]
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [media]
+    clock = SimpleNamespace(now=media.date.timestamp(), monotonic=time.monotonic)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr("musicops.vmomo.time", clock)
+
+    async def expiring_transfer(*_args, **_kwargs):
+        telegram.downloads += 1
+        yield telegram.payload
+        clock.now += 60
+
+    monkeypatch.setattr(telegram, "iter_download", expiring_transfer)
+    app = create_app(tmp_path, TOKEN, vmomo_client=provider)
+    with TestClient(app) as client:
+        result = _inspect(client)["result"]
+        assert result["inspect_ref_expires_at"] == clock.now + 60
+        failed = _operation(client, "download.fetch", {
+            "operation_profile": "audio_only", "inspect_ref": result["inspect_ref"],
+        }, "expired-during-transfer")
+        assert failed["status"] == "failed" and failed["error"]["code"] == "resource_expired"
+        with app.state.store._connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM temporary_files").fetchone()[0] == 0
+    assert len(telegram.clicks) == telegram.downloads == 1
+    assert not list((tmp_path / "temporary").iterdir())
+
+
+def test_inspected_audio_composes_with_normalized_staging(replay, tmp_path, monkeypatch):
+    from test_staged_import import _app, _audio_fixture, _metadata_fetch, _translated_lyrics
+
+    provider, telegram = replay
+    monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
+    sent, page, media, *_ = telegram.load("p2-quality")
+    page.message = page.message.replace("不潮不用花钱 - 林俊杰", "Canonical Song - Future", 1)
+    media.message = "Album: Canonical Album"
+    audio = media.document.attributes[0]
+    audio.title, audio.performer = "Canonical Song", "Future"
+    path = tmp_path / "synthetic.flac"
+    _audio_fixture(path)
+    telegram.payload = path.read_bytes()
+    media.file = SimpleNamespace(name=path.name, size=len(telegram.payload), mime_type="audio/flac")
+    telegram.on_search = [sent, page]
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [media]
+    app, library, metadata, _ = _app(tmp_path, cover=False, vmomo_client=provider)
+    with TestClient(app) as client:
+        inspection = _inspect(client, album="Canonical Album")
+        inputs = {
+            "inspect_ref": inspection["result"]["inspect_ref"],
+            "metadata_operation_id": _metadata_fetch(client, metadata),
+            "manifest_sha256": metadata.digest, "provider_track_id": "track-1",
+        }
+        for field, value, code in (
+            ("manifest_sha256", "0" * 64, "manifest_sha256_mismatch"),
+            ("provider_track_id", "missing", "manifest_track_identity_not_unique"),
+        ):
+            rejected = _operation(client, "download.fetch", {**inputs, field: value}, f"invalid-{field}")
+            assert rejected["error"]["code"] == code
+        assert telegram.downloads == 0
+        fetched = _operation(client, "download.fetch", inputs, "fetch-normalized")
+        assert fetched["status"] == "succeeded", fetched
+        temporary = fetched["result"]["temporary_file"]
+        staged = _operation(client, "library.import.prepare", {
+            "download_ref": fetched["operation_id"], "lyrics": _translated_lyrics(app), "content_rating": "unknown",
+        }, "stage-inspected-file")
+        assert staged["status"] == "succeeded", staged
+        binding = staged["result"]["staged_file"]["metadata"]
+        assert binding["source_sha256"] == temporary["sha256"] == hashlib.sha256(telegram.payload).hexdigest()
+        assert binding["source_temporary_file_id"] == temporary["temporary_file_id"]
+        assert binding["manifest_sha256"] == metadata.digest
+    assert len(telegram.clicks) == telegram.downloads == 1
+    assert not list(library.iterdir())
+
+
+def test_failed_inspection_is_not_reusable_and_does_not_rearm_guard(replay, tmp_path, monkeypatch):
+    provider, telegram = replay
+    monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
+    sent, page, default, first, target, last = telegram.load("p2-quality")[4:10]
+    telegram.on_search = [sent, page]
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [default]
+    telegram.on_click[(default.id, "SQ")] = [first, target, last]
+    app = create_app(tmp_path, TOKEN, vmomo_client=provider)
+    with TestClient(app) as client:
+        failed = _inspect(client, "SQ")
+        assert failed["error"]["code"] == "ambiguous_media" and not failed["error"]["retryable"]
+        assert failed["error"]["detail"]["late_response_guard_seconds"] == 30
+        assert "inspect_ref" not in failed["error"]["detail"]
+        until = provider._unsettled_until
+        blocked = _operation(client, "download.inspect", failed["input"], "blocked-inspect")
+        assert blocked["error"]["code"] == "provider_settling" and blocked["error"]["retryable"]
+        assert blocked["error"]["detail"]["blocked_before_io"]
+        assert provider._unsettled_until == until
+        rejected = _operation(client, "download.fetch", {
+            "operation_profile": "audio_only", "inspect_ref": failed["operation_id"],
+        }, "failed-reference")
+        assert rejected["error"]["code"] == "resource_operation_not_succeeded"
+    assert len(telegram.clicks) == 2 and telegram.downloads == 0
+
+
+@pytest.mark.parametrize("use_inspection", [True, False])
+def test_transfer_flood_stops_retries_and_blocks_search(replay, tmp_path, monkeypatch, use_inspection):
+    from telethon.errors import FloodWaitError
+
+    provider, telegram = replay
+    monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
+    sent, page, media, *_ = telegram.load("p2-quality")
+    telegram.on_search = [sent, page]
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [media]
+
+    def rate_limited(*_args, **_kwargs):
+        telegram.downloads += 1
+        raise FloodWaitError(request=None, capture=50)
+
+    monkeypatch.setattr(telegram, "iter_download", rate_limited)
+    app = create_app(tmp_path, TOKEN, vmomo_client=provider)
+    with TestClient(app) as client:
+        if use_inspection:
+            inputs = {"inspect_ref": _inspect(client)["result"]["inspect_ref"]}
+        else:
+            search = _operation(client, "download.search", {"query": QUERY}, "transfer-search")
+            inputs = {
+                "search_operation_id": search["operation_id"], "search_msg_id": page.id,
+                "candidate_index": 1, "vmomo_quality": "default", "expected_album": "JJ陆",
+            }
+        result = _operation(client, "download.fetch", {"operation_profile": "audio_only", **inputs}, "limited-fetch")
+        error = result["error"]
+        assert error["code"] == "provider_rate_limited" and error["detail"]["retry_after_seconds"] == 50
+        assert error["retryable"] is use_inspection
+        assert telegram.downloads == len(telegram.clicks) == 1
+        assert provider.search(QUERY)["error"] == "provider_rate_limited" and telegram.sent == [QUERY]
