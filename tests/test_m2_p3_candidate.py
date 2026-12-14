@@ -33,7 +33,7 @@ def test_download_reference_derives_and_binds_verified_source():
         status="succeeded",
         payload_expires_at=time.time() + 60,
         result={
-            "temporary_file": {"id": "temporary-audio"},
+            "temporary_file": {"temporary_file_id": "temporary-audio"},
             "metadata_operation_id": "metadata-operation",
             "manifest_sha256": manifest_sha256,
             "provider_track_id": "provider-track",
@@ -67,7 +67,7 @@ def test_download_reference_rejects_conflicting_explicit_binding():
         status="succeeded",
         payload_expires_at=time.time() + 60,
         result={
-            "temporary_file": {"id": "temporary-audio"},
+            "temporary_file": {"temporary_file_id": "temporary-audio"},
             "metadata_operation_id": "metadata-operation",
             "manifest_sha256": "a" * 64,
             "provider_track_id": "provider-track",
@@ -99,7 +99,7 @@ def test_download_reference_rejects_expired_operation():
         action="download.fetch",
         status="succeeded",
         payload_expires_at=time.time() - 1,
-        result={"temporary_file": {"id": "temporary-audio"}},
+        result={"temporary_file": {"temporary_file_id": "temporary-audio"}},
     )
     context = SimpleNamespace(store=SimpleNamespace(get_operation=lambda _operation_id: operation))
     model = StagedImportPrepareInput(
@@ -119,7 +119,7 @@ def test_download_reference_rejects_temporary_file_from_another_operation():
         status="succeeded",
         payload_expires_at=time.time() + 60,
         result={
-            "temporary_file": {"id": "temporary-audio"},
+            "temporary_file": {"temporary_file_id": "temporary-audio"},
             "metadata_operation_id": "metadata-operation",
             "manifest_sha256": "a" * 64,
             "provider_track_id": "provider-track",
@@ -149,7 +149,7 @@ def test_download_reference_rejects_expired_temporary_file(tmp_path):
         status="succeeded",
         payload_expires_at=time.time() + 60,
         result={
-            "temporary_file": {"id": "temporary-audio"},
+            "temporary_file": {"temporary_file_id": "temporary-audio"},
             "metadata_operation_id": "metadata-operation",
             "manifest_sha256": "a" * 64,
             "provider_track_id": "provider-track",

@@ -356,7 +356,7 @@ def _resolve_download_ref(context: ActionContext, model: Any) -> Any:
     result = source.result or {}
     temporary = result.get("temporary_file") or {}
     derived = {
-        "temporary_file_id": str(temporary.get("id") or ""),
+        "temporary_file_id": str(temporary.get("temporary_file_id") or ""),
         "metadata_operation_id": str(result.get("metadata_operation_id") or ""),
         "manifest_sha256": str(result.get("manifest_sha256") or "").lower(),
         "provider_track_id": str(result.get("provider_track_id") or ""),

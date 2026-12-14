@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from conftest import FakeNavidrome, HEADERS, TOKEN, approve, submit, wait_for_operation
+from test_download_actions import FakeVmomo
 from musicops.api import create_app
 from musicops.approval_renderer import render_approval
 from musicops.actions import ActionFailure
@@ -216,7 +217,7 @@ class LyricsProvider:
         raise AssertionError("not used")
 
 
-def _app(tmp_path: Path, *, cover: bool = True, library_type=LibraryInspector, navidrome_client=None, mutation_mode=None):
+def _app(tmp_path: Path, *, cover: bool = True, library_type=LibraryInspector, navidrome_client=None, mutation_mode=None, vmomo_client=None):
     library_root = tmp_path / "library"
     library_root.mkdir()
     provider = MetadataProvider(cover=cover)
@@ -227,6 +228,7 @@ def _app(tmp_path: Path, *, cover: bool = True, library_type=LibraryInspector, n
         TOKEN,
         library_inspector=library_type(library_root),
         navidrome_client=navidrome,
+        vmomo_client=vmomo_client,
         metadata_provider=provider,
         lyrics_provider=LyricsProvider(),
         mutation_mode=mutation_mode,
@@ -440,6 +442,59 @@ def _translated_lyrics(app) -> dict:
         "evidence_operation_ids": [search.id],
         "source_language": "en",
     }
+
+
+def test_normalized_prepare_consumes_real_download_result(tmp_path):
+    candidate = {"index": 1, "title": "Canonical Song", "artist": "Future", "msg_id": 42}
+
+    class FixtureVmomo(FakeVmomo):
+        def request_media(self, *args, **kwargs):
+            result = super().request_media(*args, **kwargs)
+            result["candidate"] = candidate
+            return result
+
+        def stage_download(self, media_msg_id, output_dir, **kwargs):
+            output_dir.mkdir(parents=True, exist_ok=True)
+            path = output_dir / "download.flac"
+            _audio_fixture(path)
+            return {"success": True, "media_msg_id": media_msg_id, "file_path": str(path)}
+
+    app, library, provider, _ = _app(tmp_path, cover=False, vmomo_client=FixtureVmomo())
+    search, _ = app.state.store.create_operation(
+        action="download.search", input={"query": "Canonical Song"}, request_id="reference-search",
+    )
+    app.state.store.finish(search.id, status="succeeded", result={"provider": "vmomo", "candidates": [candidate]})
+
+    with TestClient(app) as client:
+        binding = {
+            "metadata_operation_id": _metadata_fetch(client, provider),
+            "manifest_sha256": provider.digest,
+            "provider_track_id": "track-1",
+        }
+        submitted = submit(client, "download.fetch", {
+            **binding, "search_operation_id": search.id, "candidate_index": 1, "vmomo_quality": "SQ",
+        }, "reference-download")
+        assert submitted.status_code == 202, submitted.text
+        download = wait_for_operation(client, submitted.json()["operation"]["operation_id"])
+        assert download["status"] == "succeeded", download
+        temporary = download["result"]["temporary_file"]
+        options = {"lyrics": _translated_lyrics(app), "content_rating": "unknown"}
+        staged = []
+        for label, inputs in {
+            "reference": {"download_ref": download["operation_id"]},
+            "explicit": {**binding, "temporary_file_id": temporary["temporary_file_id"]},
+        }.items():
+            response = submit(client, "library.import.prepare", {**inputs, **options}, f"prepare-{label}")
+            assert response.status_code == 202, response.text
+            operation = wait_for_operation(client, response.json()["operation"]["operation_id"])
+            assert operation["status"] == "succeeded", operation
+            result = operation["result"]["staged_file"]
+            assert result["metadata"]["source_temporary_file_id"] == temporary["temporary_file_id"]
+            assert result["metadata"]["source_sha256"] == temporary["sha256"]
+            assert result["metadata"]["manifest_sha256"] == provider.digest
+            staged.append(result["sha256"])
+        assert staged[0] == staged[1]
+        assert not list(library.iterdir())
 
 
 def _prepare_unavailable_explicit(client, app, provider: MetadataProvider, *, suffix: str, quality: str = "SQ"):

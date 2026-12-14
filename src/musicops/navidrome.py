@@ -416,16 +416,21 @@ class NavidromeClient:
         if not expected_path:
             return {"ok": False, "error_type": "empty_path", "file_path": expected_path, "matched": False, "match_type": "", "results": []}
         expected = expected_metadata or {}
-        default_query = str(expected.get("title") or expected.get("album") or expected_path) if match_strategy == "unique_metadata" else expected_path
-        search_query = (query or default_query).strip()
+        default_query = str(expected.get("title") or "").strip()
+        if not default_query and match_strategy == "unique_metadata":
+            default_query = str(expected.get("album") or "").strip()
+        search_query = query.strip() or default_query or expected_path
         evidence = self.db_search_evidence(search_query, limit=limit)
         results = evidence.get("results") or []
         path_matched_rows = []
+        unmapped_path_count = 0
         for row in results:
             reported = str(row.get("path") or "")
             kind, relative = map_index_path(reported, self.config.reported_music_root)
             if reported == expected_path or (kind == "reported_absolute" and relative == expected_path):
                 path_matched_rows.append(row)
+            elif kind == "index_root_unmapped":
+                unmapped_path_count += 1
         metadata_candidates = [row for row in results if _metadata_row_matches(row, expected)] if expected else []
         path_matched = bool(path_matched_rows)
         if match_strategy == "unique_metadata":
@@ -439,6 +444,16 @@ class NavidromeClient:
             metadata_matched = bool(metadata_matched_rows) if expected else None
             matched = path_matched and (metadata_matched if expected else True)
             match_type = "path_and_metadata" if matched and expected else ("path" if matched else "")
+        if not evidence.get("ok"):
+            path_reason = "index_query_failed"
+        elif path_matched:
+            path_reason = "exact_path_match"
+        elif not results:
+            path_reason = "no_candidates"
+        elif unmapped_path_count:
+            path_reason = "index_root_unmapped"
+        else:
+            path_reason = "path_mismatch"
         return {
             "ok": bool(evidence.get("ok")),
             "file_path": expected_path,
@@ -450,6 +465,8 @@ class NavidromeClient:
             "metadata_candidate_count": len(metadata_candidates),
             "metadata_ambiguous": len(metadata_candidates) > 1,
             "path_status": "visible" if path_matched else "not_visible",
+            "path_reason": path_reason,
+            "unmapped_path_count": unmapped_path_count,
             "metadata_status": (
                 "not_requested" if not expected else
                 "matched" if metadata_matched else

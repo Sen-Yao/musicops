@@ -120,7 +120,11 @@ The normal import path is:
 3. Run `download.search`, then call `download.fetch` with its operation ID,
    candidate index, and the selected canonical metadata operation/manifest/track.
 4. Resolve content rating and best-effort lyrics/translation/cover evidence.
-5. Call `library.import.prepare` to create one normalized staged artifact.
+5. Call `library.import.prepare` with the successful `download.fetch` Operation
+   ID as `download_ref` to create one normalized staged artifact. The download
+   result exposes the file ID as `temporary_file.temporary_file_id`. The server
+   revalidates the temporary file and its manifest binding. The four explicit
+   binding fields remain supported for callers that supply them directly.
 6. Submit `library.import`; when the response requires approval, review and
    approve exactly that server-generated artifact.
 7. Inspect the publication read-back. Run `navidrome.verify` with
@@ -130,6 +134,14 @@ The normal import path is:
 The library write is complete after its file and managed metadata read-back
 passes. Navidrome visibility may lag; do not repeat the import just because
 indexing is delayed.
+
+For `navidrome.verify`, an explicit `query` controls candidate retrieval.
+Otherwise an available `expected_metadata.title` is used, with the file path
+as the fallback for `exact_path`. Exact-path verification still requires the
+reported path or its configured library-relative mapping to match. Inspect
+`path_reason` for `no_candidates`, `index_root_unmapped` (with the unmapped
+candidate count), or `path_mismatch`. A bounded query with no candidates only
+describes that search result. Use `library.read` for live file evidence.
 
 The target filename and metadata are server-derived. Existing different bytes
 produce `replacement_decision_required`; MusicOps never overwrites or adds a

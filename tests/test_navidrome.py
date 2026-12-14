@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from musicops.navidrome import NavidromeClient
+import pytest
+
+from musicops.navidrome import NavidromeClient, NavidromeConfig
 
 
 TARGET = "_MusicOpsSmoke/2026-07-17/The Real Her - Drake - gateway-smoke.mp3"
@@ -47,6 +49,38 @@ def test_path_evidence_rejects_metadata_match_at_a_different_path():
     assert evidence["path_matched"] is False
     assert evidence["metadata_matched"] is False
     assert evidence["matched_rows"] == []
+    assert evidence["path_reason"] == "path_mismatch"
+
+
+@pytest.mark.parametrize(("query", "expected", "selected"), [
+    ("", EXPECTED_METADATA, "The Real Her"),
+    ("explicit lookup", EXPECTED_METADATA, "explicit lookup"),
+    ("", {}, TARGET),
+])
+def test_exact_path_recall_query_is_independent_of_index_path(query, expected, selected):
+    client = _client_with_results([{"path": TARGET, **EXPECTED_METADATA}])
+
+    evidence = client.path_evidence(TARGET, query=query, expected_metadata=expected)
+
+    assert evidence["query"] == selected
+    assert evidence["matched"] is True
+    assert evidence["path_reason"] == "exact_path_match"
+
+
+@pytest.mark.parametrize(("root", "results", "reason", "unmapped_count"), [
+    ("/music", [], "no_candidates", 0),
+    ("", [{"path": f"/music/{TARGET}", **EXPECTED_METADATA}], "index_root_unmapped", 1),
+    ("/music", [{"path": f"/music/{TARGET}", **EXPECTED_METADATA}], "exact_path_match", 0),
+])
+def test_exact_path_reports_recall_and_mapping_evidence(root, results, reason, unmapped_count):
+    client = _client_with_results(results)
+    client.config = NavidromeConfig(reported_music_root=root)
+
+    evidence = client.path_evidence(TARGET, expected_metadata=EXPECTED_METADATA)
+
+    assert evidence["path_reason"] == reason
+    assert evidence["unmapped_path_count"] == unmapped_count
+    assert evidence["matched"] is (reason == "exact_path_match")
 
 
 def test_path_evidence_requires_expected_metadata_on_the_exact_path():

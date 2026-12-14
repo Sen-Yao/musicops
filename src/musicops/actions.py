@@ -2205,11 +2205,15 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "navidrome.verify": {
         "summary": "Verify an indexed path and optionally its current album group.",
         "preconditions": [
-            "Use library.read for live evidence. This action verifies index visibility after a scan.",
+            "Use library.read for live evidence. This action checks one bounded index query, using explicit query, then expected title, then the file path for exact_path.",
             "With Report Real Path configured, a verified MusicOps relative path can match a mapped indexed path. Existing exact index paths and unique_metadata retain their meanings.",
             "expected_album_group reads getAlbum and requires a completed scan and a unique exact-path hit.",
         ],
-        "returns": ["Path match and optional album_group_evidence with expected and observed group properties and scan status.", "verification_status distinguishes verified, not_visible, metadata_mismatch, actual_mismatch and ambiguous."],
+        "returns": [
+            "Path match and optional album_group_evidence with expected and observed group properties and scan status.",
+            "verification_status distinguishes verified, not_visible, metadata_mismatch, actual_mismatch and ambiguous.",
+            "Read path_reason to distinguish no_candidates, index_root_unmapped and path_mismatch. A search miss does not establish index delay.",
+        ],
     },
     "metadata.search": {
         "summary": "Find candidate canonical releases from configured metadata providers.",
