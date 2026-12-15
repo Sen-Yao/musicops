@@ -38,6 +38,7 @@ from musicops.provenance import verify_source_manifest
 from musicops.remote_stt import run_remote_clip_stt
 from musicops.resource_refs import cover_resource
 from musicops.store import ApprovalError, MusicOpsStore, OperationRecord, RequestConflict
+from musicops.topics import TOPICS, topic_view
 from musicops.vmomo import UnconfiguredVmomoClient, VmomoClient
 
 
@@ -600,8 +601,13 @@ def create_app(
         }
 
     @app.get("/protocol", dependencies=[Depends(_check_token(api_token))])
-    def protocol() -> dict[str, Any]:
-        return service_guide(build_info(), action_schema_digest)
+    def protocol(topic: str | None = None) -> dict[str, Any]:
+        guide = service_guide(build_info(), action_schema_digest)
+        if topic is None:
+            return guide
+        if topic not in TOPICS and topic not in {"start", "execution"}:
+            raise HTTPException(status_code=404, detail="unknown_protocol_topic")
+        return topic_view(guide, topic)
 
     @app.get("/actions", dependencies=[Depends(_check_token(api_token))])
     def actions(

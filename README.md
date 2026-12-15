@@ -11,6 +11,13 @@ library.
 
 ## HTTP Surface
 
+Start with authenticated `GET /protocol?topic=start`. Follow one relevant
+topic or the direct lookup contract. Use compact contracts for selected
+actions and follow their full links for nested definitions. The execution
+topic covers submission, observation, recovery and approval. The original
+`GET /protocol` still supplies the integrated protocol and links to start.
+Guidance and owner preferences do not grant permission or override live policy.
+
 ```text
 GET  /health/live
 GET  /health/ready

@@ -20,6 +20,7 @@ def service_guide(build: dict[str, Any], schema_digest: str) -> dict[str, Any]:
         "schema_digest": schema_digest,
         "purpose": "Discover, verify, acquire, and manage tracks using independent server-side actions.",
         "discovery": {
+            "start": "/protocol?topic=start",
             "catalog": "/actions?view=catalog",
             "compact": "/actions?names=navidrome.search,library.read,library.search&view=compact",
             "full": "/actions?names=library.read&view=full",
@@ -138,7 +139,8 @@ def discovery_view(row: dict[str, Any], view: str) -> dict[str, Any]:
     return {
         **common,
         "required": schema.get("required", []),
-        "input": _outline(properties),
+        # Strip schema annotations inside fields, never the field named "title".
+        "input": {field: _outline(spec) for field, spec in properties.items()},
         "example_input_fields": list(example_input),
         **({"definition_required_fields": nested} if nested else {}),
         **({"nested_schema": "Follow full_contract for referenced nested definitions."} if "$defs" in schema else {}),
