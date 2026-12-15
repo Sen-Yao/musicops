@@ -667,7 +667,7 @@ def test_inspected_audio_composes_with_normalized_staging(replay, tmp_path, monk
     monkeypatch.setattr(provider, "availability", lambda: ("available", ""))
     sent, page, media, *_ = telegram.load("p2-quality")
     page.message = page.message.replace("不潮不用花钱 - 林俊杰", "Canonical Song - Future", 1)
-    media.message = "Album: Canonical Album"
+    media.message = "Album: Canonical--Album"
     audio = media.document.attributes[0]
     audio.title, audio.performer = "Canonical Song", "Future"
     path = tmp_path / "synthetic.flac"
@@ -762,3 +762,81 @@ def test_transfer_flood_stops_retries_and_blocks_search(replay, tmp_path, monkey
         assert error["retryable"] is use_inspection
         assert telegram.downloads == len(telegram.clicks) == 1
         assert provider.search(QUERY)["error"] == "provider_rate_limited" and telegram.sent == [QUERY]
+
+@pytest.mark.parametrize("album,marker,error", [
+    ("夜的钢琴曲--石进原创钢琴曲14首", "", ""),
+    ("夜的钢琴曲 — 石进原创钢琴曲14首", " [Explicit]", ""),
+    ("", "", ""),
+    ("夜的钢琴曲 石进原创钢琴曲15首", "", "media_album_mismatch"),
+    ("夜的钢琴曲 石进原创钢琴曲14首", " (Clean)", "media_content_version_conflict"),
+])
+def test_album_and_version_attribution(replay, album, marker, error):
+    provider, telegram = replay
+    _, page, media, *_ = telegram.load("p2-quality")
+    page.message = page.message.replace("不潮不用花钱 - 林俊杰", "雨葵 (Explicit) - 石进", 1)
+    audio = media.document.attributes[0]
+    audio.title, audio.performer = "雨葵" + marker, "石进"
+    media.message = "Album: " + album if album else ""
+    telegram.messages[page.id] = page
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [media]
+    result = observe(provider, page, album="夜的钢琴曲 石进原创钢琴曲14首")
+    assert result.get("error", "") == error, result
+    row = result["default_media_candidates"][0]
+    assert row["content_version"]["status"] == (
+        "conflict" if "Clean" in marker else "match" if marker else "missing"
+    )
+    if error:
+        assert "selected_media" not in result and result["late_response_guard_seconds"] == 30
+    else:
+        assert result["selected_media"] == row
+        assert row["album_matches"] is (True if album else None)
+
+
+def test_missing_album_cannot_replace_direct_association(replay):
+    provider, telegram = replay
+    _, page, media, *_ = telegram.load("p2-quality")
+    media.message = ""
+    media.reply_to_msg_id = None
+    evidence, selected, error = provider._media_evidence(
+        [media], page, binding(provider, page), "", need_album_or_direct=True,
+    )
+    assert selected is None and error == "ambiguous_media"
+    assert evidence[0]["direct_association_required"]
+
+def test_quality_change_cannot_reverse_default_marker(replay):
+    provider, telegram = replay
+    _, page, default, alternate, *_ = telegram.load("p2-quality")
+    default.document.attributes[0].title += " (Explicit)"
+    alternate.document.attributes[0].title += " [Clean]"
+    telegram.messages[page.id] = page
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [default]
+    telegram.on_click[(default.id, "HQ")] = [alternate]
+    result = observe(provider, page, "HQ")
+    assert result["error"] == "media_content_version_conflict"
+    assert result["quality_media_candidates"][0]["content_version"]["source"] == "default_media"
+    assert "selected_media" not in result
+
+
+def test_shared_page_reply_does_not_prove_expected_album(replay):
+    provider, telegram = replay
+    _, _, page, media, *_ = telegram.load("p1-candidates")
+    candidate = binding(provider, page)
+    assert candidate["same_name_indexes"]
+    media.message = ""
+    media.reply_to_msg_id = page.id
+    telegram.messages[page.id] = page
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [media]
+    assert observe(provider, page)["error"] == "media_album_unconfirmed"
+
+def test_yukui_unique_unmarked_recording(replay):
+    provider, telegram = replay
+    _, page, media, *_ = telegram.load("p2-quality")
+    page.message = page.message.replace("不潮不用花钱 - 林俊杰", "雨葵 - 石进", 1)
+    audio = media.document.attributes[0]
+    audio.title, audio.performer = "雨葵", "石进"
+    media.message = "Album: 夜的钢琴曲--石进原创钢琴曲14首"
+    telegram.messages[page.id] = page
+    telegram.on_click[(page.id, page.buttons[0][0].text)] = [media]
+    result = observe(provider, page, album="夜的钢琴曲 石进原创钢琴曲14首")
+    assert result["selected_media"]["album_evidence"]["status"] == "equivalent_display_variant"
+    assert result["media_msg_id"] == media.id

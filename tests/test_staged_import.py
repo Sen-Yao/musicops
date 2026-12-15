@@ -543,6 +543,8 @@ def test_personal_auto_normalized_import_publishes_exact_bytes_without_approval(
         assert record.metadata["vmomo_quality"] == quality
         assert record.metadata["quality_selection"]["selected"] == quality
         payload = {"staged_file_id": record.id, "target_file_path": "Canonical Song - Future.flac", "manifest_sha256": provider.digest}
+        if quality == "default":
+            payload = {"staged_file_id": record.id}
         response = submit(client, "library.import", payload, "auto-normalized-import")
         assert response.status_code == 202, response.text
         assert "approval" not in response.json()
@@ -550,7 +552,7 @@ def test_personal_auto_normalized_import_publishes_exact_bytes_without_approval(
         assert operation["status"] == "succeeded", operation
         assert operation["approval_id"] is None
         assert operation["mutation_plan"]["items"][0]["staged_file_id"] == record.id
-        published = library_root / payload["target_file_path"]
+        published = library_root / "Canonical Song - Future.flac"
         assert hashlib.sha256(published.read_bytes()).hexdigest() == record.sha256
         assert operation["result"]["ok"] is True
         assert operation["result"]["publication_status"] == "published_pending_visibility"
@@ -703,11 +705,7 @@ def test_normalized_import_prepares_exact_bytes_renders_html_and_publishes_indep
         preview_response = submit(
             client,
             "library.import",
-            {
-                "staged_file_id": record.id,
-                "target_file_path": "Canonical Song - Future.flac",
-                "manifest_sha256": provider.digest,
-            },
+            {"staged_file_id": record.id},
             "preview-import-0001",
         )
         assert preview_response.status_code == 202, preview_response.text
@@ -1156,3 +1154,112 @@ def test_positive_rating_without_evidence_still_rejected(tmp_path, rating):
         operation=wait_for_operation(client,response.json()["operation"]["operation_id"])
         assert operation["status"] == "failed"
         assert operation["error"]["code"] == "content_rating_stt_required"
+
+def test_version_and_album_evidence_is_field_specific():
+    from musicops.identity import compare_track_identities, title_parts
+
+    assert title_parts("Explicit Love")[1] == ""
+    result = compare_track_identities(
+        {"title": "Song (Clean)", "album": "Part One"},
+        {"title": "Song [Explicit]", "album": "Part--One"},
+    )
+    assert not result["compatible"] and result["classification"] == "content_version_conflict"
+    assert result["fields"]["album"]["status"] == "equivalent_display_variant"
+    for field in ("title", "artist", "album"):
+        assert not _identity_compatible({field: "A-B"}, {field: "A B"})
+
+
+def test_explicit_title_respects_unknown_canonical_and_bound_audio(tmp_path):
+    from types import SimpleNamespace
+    from musicops.normalized_import import _content_rating_for_staging
+
+    app, _, _, _ = _app(tmp_path, cover=False)
+    context = app.state.action_context
+    source = context.store.get_temporary_file(_seed_download(app, explicit=True))
+    model = SimpleNamespace(content_rating="unknown", content_rating_reason="uncertain", content_rating_stt_operation_id="")
+
+    def rate(title="Canonical Song"):
+        return _content_rating_for_staging(context, model, source_record=source, track={"title": title})
+
+    assert rate()["value"] == "unknown"
+    model.content_rating = "explicit"
+    with pytest.raises(ActionFailure, match="content_rating_stt_required"):
+        rate("Canonical Song (Clean)")
+    assert rate()["source"] == "vmomo_original_title"
+    for file_id in ("other", source.id):
+        op, _ = context.store.create_operation(action="audio.transcribe", input={"temporary_file_id": file_id},
+                                               request_id="rating-case-" + file_id)
+        context.store.finish(op.id, status="succeeded", result={"evidence": [
+            {"status": "succeeded", "transcript": "replacement word"},
+        ]})
+        model.content_rating_stt_operation_id = op.id
+        if file_id != source.id:
+            with pytest.raises(ActionFailure, match="content_rating_stt_source_mismatch"):
+                rate()
+    for transcript in ("", {"omitted": True}):
+        invalid, _ = context.store.create_operation(action="audio.transcribe", input={"temporary_file_id": source.id},
+                                                    request_id="invalid-transcript-" + type(transcript).__name__)
+        context.store.finish(invalid.id, status="succeeded", result={"evidence": [
+            {"status": "succeeded", "transcript": transcript},
+        ]})
+        model.content_rating_stt_operation_id = invalid.id
+        with pytest.raises(ActionFailure, match="content_rating_positive_stt_evidence_required"):
+            rate()
+    model.content_rating_stt_operation_id = op.id
+    model.content_rating = "clean"
+    model.content_rating_reason = "replacement word at the disputed line"
+    decision = rate()
+    assert decision["value"] == "clean" and decision["source"] == "bounded_stt"
+    assert decision["warnings"][0]["code"] == "content_rating_conflict"
+
+
+def test_p0_media_description_disables_conflicting_title_default(tmp_path):
+    from types import SimpleNamespace
+    from musicops.normalized_import import _content_rating_for_staging
+
+    app, _, _, _ = _app(tmp_path, cover=False)
+    context = app.state.action_context
+    operation, _ = context.store.create_operation(action="download.fetch", input={}, request_id="old-fetch")
+    source = SimpleNamespace(id="old-temp", source_operation_id=operation.id,
+                             metadata={"candidate": {"title": "Song (Explicit)"}})
+    context.store.finish(operation.id, status="succeeded", result={
+        "temporary_file": {"temporary_file_id": source.id},
+        "media_description": {"declared": {"title": "Song (Clean)"}},
+    })
+    model = SimpleNamespace(content_rating="explicit", content_rating_stt_operation_id="", content_rating_reason="")
+    with pytest.raises(ActionFailure, match="content_rating_stt_required") as failure:
+        _content_rating_for_staging(context, model, source_record=source, track={})
+    assert failure.value.detail["markers"]["media"] == "clean"
+
+
+def test_id_only_publication_locks_target_and_rechecks_approval(tmp_path, monkeypatch):
+    app, library, provider, _ = _app(tmp_path, cover=False)
+    store = app.state.store
+    with TestClient(app) as client:
+        staged = _prepare_unavailable_explicit(client, app, provider, suffix="guards")
+        staged_id = staged["temporary_file_id"]
+        body = {"staged_file_id": staged_id}
+        for field, value, error in (
+            ("target_file_path", "other.flac", "staged_target_path_mismatch"),
+            ("manifest_sha256", "0" * 64, "staged_manifest_sha256_mismatch"),
+        ):
+            res = submit(client, "library.import", {**body, field: value}, "reject-" + field)
+            assert res.status_code == 422 and res.json()["detail"] == error
+        approval = submit(client, "library.import", body, "guard-preview").json()["approval"]
+        target = approval["preview"]["items"][0]["target_file_path"]
+        locks = []
+        acquire = store.acquire_resources
+
+        def observe(operation_id, resources, **kwargs):
+            locks.extend(resources)
+            return acquire(operation_id, resources, **kwargs)
+
+        monkeypatch.setattr(store, "acquire_resources", observe)
+        audit = dict(staged["metadata"], target_file_path="changed.flac")
+        with store._connect() as con:
+            con.execute("UPDATE temporary_files SET metadata_json=? WHERE id=?", (json.dumps(audit), staged_id))
+        result = approve(client, approval["approval_id"], "guard-execute")
+        assert result["error"]["code"] == "approval_target_path_mismatch"
+        assert ("write", "library:" + target) in locks
+        assert ("write", "temporary:" + staged_id) in locks
+        assert not list(library.iterdir())

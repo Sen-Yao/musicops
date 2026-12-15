@@ -153,7 +153,7 @@ def _normalized_input(action_name: str, validated: BaseModel) -> dict[str, Any]:
         mode="json",
         exclude_none=action_name in {
             "library.search", "library.read", "navidrome.search", "download.search", "library.album_diagnose", "library.update_cover",
-            "library.update_lyrics", "library.update_metadata", "library.import.prepare",
+            "library.update_lyrics", "library.update_metadata", "library.import.prepare", "library.import",
         },
     )
     if action_name == "download.fetch":
@@ -235,6 +235,13 @@ def create_app(
             return
         try:
             model = action.input_model.model_validate(operation.input)
+            if action.name == "library.import":
+                from musicops.normalized_import import bind_staged_target
+
+                model = bind_staged_target(context, operation, model)
+        except ActionFailure as exc:
+            store.finish(operation.id, status=OperationStatus.FAILED.value, error=exc.to_dict(), worker_id=worker_id)
+            return
         except ValidationError as exc:
             store.finish(
                 operation.id,

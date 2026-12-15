@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 
-from musicops.identity import compare_track_identities, identity_key, normalize_artist_identity, normalize_identity_text
+from musicops.identity import compare_track_identities, compare_versions, identity_key, normalize_artist_identity, title_parts
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -440,7 +440,7 @@ class TelethonVmomoClient:
     @staticmethod
     def _same_name(first: dict[str, Any], second: dict[str, Any]) -> bool:
         return (
-            normalize_identity_text(first["title"]) == normalize_identity_text(second["title"])
+            title_parts(first["title"])[0] == title_parts(second["title"])[0]
             and normalize_artist_identity(first["artist"]) == normalize_artist_identity(second["artist"])
         )
 
@@ -472,11 +472,8 @@ class TelethonVmomoClient:
 
     @staticmethod
     def _provider_labels(candidate: dict[str, Any]) -> list[str]:
-        text = " ".join(str(candidate.get(key) or "") for key in ("title", "artist"))
-        labels: list[str] = []
-        if re.search(r"(^|[^A-Za-z])explicit([^A-Za-z]|$)", text, flags=re.IGNORECASE):
-            labels.append("Explicit")
-        return labels
+        marker = title_parts(candidate.get("title"))[1]
+        return [marker.title()] if marker else []
 
     async def _recent(self, client: Any, source_id: int | None = None) -> dict[int, Any]:
         recent = {msg.id: msg async for msg in client.iter_messages(self.bot, limit=30)}
@@ -731,7 +728,8 @@ class TelethonVmomoClient:
         }
 
     def _media_evidence(
-        self, messages, source, candidate, expected_album, require_direct=False, keywords=(),
+        self, messages, source, candidate, expected_album, require_direct=False, keywords=(), need_album_or_direct=False,
+        default_marker="",
     ) -> tuple[list[dict[str, Any]], Any | None, str]:
         evidence = []
         eligible = []
@@ -741,12 +739,19 @@ class TelethonVmomoClient:
                 continue
             description = self._media_description(msg, self._audio(msg))
             declared = description["declared"]
-            identity = compare_track_identities(candidate, declared)
+            identity = compare_track_identities({**candidate, "album": expected_album}, declared)
             identity_statuses = {"exact", "equivalent_display_variant", "truncated_provider_field"}
             fields = identity["fields"]
             identity_matches = all(fields[key]["status"] in identity_statuses for key in ("title", "artist"))
             identity_conflicts = any(fields[key]["status"] == "mismatch" for key in ("title", "artist"))
-            album_match = bool(declared["album"] and identity_key(expected_album) == identity_key(declared["album"]))
+            album_status = fields["album"]["status"]
+            album_match = None if album_status == "not_compared" else album_status != "mismatch"
+            needs_direct = require_direct or (need_album_or_direct and not album_match)
+            version = identity["content_version"]
+            if default_marker and not version["expected"]:
+                version = {**compare_versions(default_marker, version["actual"]), "source": "default_media"}
+            album_required = bool(candidate.get("same_name_indexes") and expected_album)
+            missing_disambiguation = album_required and album_match is None
             reply = self._reply_to(msg)
             direct = msg.id == source.id or reply == source.id
             association = "source_edit" if msg.id == source.id else "reply_to_source" if direct else (
@@ -758,14 +763,18 @@ class TelethonVmomoClient:
                 "association": association,
                 "version": "edited_source" if msg.id == source.id else "new_message",
                 "identity_matches": identity_matches,
-                "album_matches": album_match if expected_album else None,
-                "direct_association_required": require_direct,
+                "album_matches": album_match,
+                "album_evidence": fields["album"],
+                "album_required": album_required,
+                "content_version": version,
+                "direct_association_required": needs_direct,
                 "keywords_match": keyword_match if keywords else None,
             })
             if association == "unrelated_reply" or identity_conflicts:
                 continue
             competitors.append(msg)
-            if identity_matches and keyword_match and (not expected_album or album_match) and (not require_direct or direct):
+            if (identity_matches and keyword_match and album_match is not False and not missing_disambiguation
+                    and version["status"] != "conflict" and (not needs_direct or direct)):
                 eligible.append((msg, direct))
         direct_matches = [msg for msg, direct in eligible if direct]
         direct_competitors = [
@@ -775,6 +784,14 @@ class TelethonVmomoClient:
             return evidence, direct_matches[0], ""
         if len(eligible) == len(competitors) == 1:
             return evidence, eligible[0][0], ""
+        if len(competitors) == 1:
+            row = next(item for item in evidence if item["media_msg_id"] == competitors[0].id)
+            if row["content_version"]["status"] == "conflict":
+                return evidence, None, "media_content_version_conflict"
+            if row["album_required"] and row["album_matches"] is None:
+                return evidence, None, "media_album_unconfirmed"
+            if row["album_matches"] is False:
+                return evidence, None, "media_album_mismatch"
         if competitors:
             return evidence, None, "ambiguous_media"
         return evidence, None, "media_identity_mismatch" if evidence else "media_timeout"
@@ -837,7 +854,8 @@ class TelethonVmomoClient:
                 )
                 evidence, default, error = self._media_evidence(
                     messages, page, candidate, expected_album,
-                    require_direct=ordinary.get("callback_ack") == "failed" or (same_name and not expected_album),
+                    require_direct=ordinary.get("callback_ack") == "failed",
+                    need_album_or_direct=same_name,
                     keywords=keywords,
                 )
                 result["default_media_candidates"] = evidence
@@ -877,6 +895,8 @@ class TelethonVmomoClient:
                     explicit: dict[str, Any] = {}
                     result["interactions"]["quality"] = explicit
                     _emit_progress(on_progress, "quality_selection", requested_quality=vmomo_quality)
+                    if default:
+                        result["default_marker"] = title_parts(self._audio(default).title)[1]
                     source_document = getattr(getattr(menu, "document", None), "id", None)
                     quality_messages = await self._click_and_observe(
                         client, menu, target["position"], deadline,
@@ -891,10 +911,9 @@ class TelethonVmomoClient:
                     evidence, selected, error = self._media_evidence(
                         quality_messages, menu, candidate,
                         expected_album or (self._album_claim(default) if default else ""),
-                        require_direct=(
-                            explicit.get("callback_ack") == "failed" or not default
-                            or not (expected_album or self._album_claim(default))
-                        ),
+                        require_direct=explicit.get("callback_ack") == "failed" or not default,
+                        default_marker=result.get("default_marker", ""),
+                        need_album_or_direct=True,
                         keywords=keywords,
                     )
                     result["quality_media_candidates"] = evidence

@@ -150,8 +150,10 @@ def test_action_catalog_is_authenticated_complete_and_manager_free(tmp_path):
         assert by_name["library.import"]["requires_approval"] is True
         assert by_name["library.import.prepare"]["requires_approval"] is False
         assert set(by_name["library.import"]["input_schema"]["required"]) == {
-            "staged_file_id", "target_file_path", "manifest_sha256",
+            "staged_file_id",
         }
+        assert "staged_file.id" not in serialized
+        assert "staged_file.temporary_file_id" in serialized
 
 
 def test_read_action_is_durable_and_request_id_is_idempotent(tmp_path):

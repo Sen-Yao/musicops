@@ -7,12 +7,12 @@ from typing import Any
 from opencc import OpenCC
 
 
-IDENTITY_POLICY_VERSION = "track-identity-v2"
+IDENTITY_POLICY_VERSION = "track-identity-v3"
 
 _T2S = OpenCC("t2s")
 _KANA_OR_HANGUL = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uac00-\ud7af]")
 _HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-_VERSION_SUFFIX = re.compile(r"\s*[\(\[]\s*(?:explicit|clean)\s*[\)\]]\s*$", flags=re.IGNORECASE)
+_VERSION_SUFFIX = re.compile(r"\s*[\(\[]\s*(explicit|clean)\s*[\)\]]\s*$", flags=re.IGNORECASE)
 _ARTIST_SEPARATOR = re.compile(r"\s*(?:[;&]|\bwith\b)\s*", flags=re.IGNORECASE)
 _TRUNCATED_SUFFIX = re.compile(r"(?:\.{2,}|…)$")
 
@@ -26,8 +26,28 @@ def simplify_chinese(value: Any) -> str:
 
 
 def normalize_identity_text(value: Any) -> str:
-    text = " ".join(simplify_chinese(value).casefold().split())
-    return " ".join(_VERSION_SUFFIX.sub("", text).split())
+    return identity_key(value)
+
+
+def title_parts(value: Any) -> tuple[str, str]:
+    text = normalize_identity_text(value)
+    suffix = _VERSION_SUFFIX.search(text)
+    if suffix and suffix.start():
+        return text[:suffix.start()], suffix[1]
+    return text, ""
+
+
+def compare_versions(expected: str, actual: str) -> dict[str, str]:
+    if not expected or not actual:
+        status = "missing"
+    else:
+        status = "match" if expected == actual else "conflict"
+    return {"expected": expected, "actual": actual, "status": status}
+
+
+def album_key(value: Any) -> str:
+    # Preserve single internal hyphens, edition words, numbers and punctuation.
+    return re.sub(r"(?<=\S)\s*(?:-{2,}|[–—]+| - )\s*(?=\S)", " ", identity_key(value))
 
 
 def normalize_artist_identity(value: Any) -> tuple[str, bool]:
@@ -66,12 +86,17 @@ def compare_track_identities(expected: dict[str, Any], actual: dict[str, Any]) -
     for field in ("title", "artist", "album"):
         expected_raw = str(expected.get(field) or "").strip()
         actual_raw = str(actual.get(field) or "").strip()
-        if field == "artist":
+        if field == "title":
+            expected_normalized, left = title_parts(expected_raw)
+            actual_normalized, right = title_parts(actual_raw)
+            version = compare_versions(left, right)
+            expected_truncated = actual_truncated = False
+        elif field == "artist":
             expected_normalized, expected_truncated = normalize_artist_identity(expected_raw)
             actual_normalized, actual_truncated = normalize_artist_identity(actual_raw)
         else:
-            expected_normalized = normalize_identity_text(expected_raw)
-            actual_normalized = normalize_identity_text(actual_raw)
+            expected_normalized = album_key(expected_raw)
+            actual_normalized = album_key(actual_raw)
             expected_truncated = actual_truncated = False
 
         if not expected_normalized or not actual_normalized:
@@ -103,7 +128,10 @@ def compare_track_identities(expected: dict[str, Any], actual: dict[str, Any]) -
             "actual_normalized": actual_normalized,
         }
 
-    if compatible:
+    if version["status"] == "conflict":
+        compatible = False
+        classification = "content_version_conflict"
+    elif compatible:
         classification = "equivalent_display_variant" if saw_variant else "exact"
     elif saw_ambiguous and all(row["status"] != "mismatch" for row in fields.values()):
         classification = "ambiguous"
@@ -113,6 +141,7 @@ def compare_track_identities(expected: dict[str, Any], actual: dict[str, Any]) -
         "policy_version": IDENTITY_POLICY_VERSION,
         "compatible": compatible,
         "classification": classification,
+        "content_version": version,
         "fields": fields,
     }
 

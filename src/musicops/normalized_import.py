@@ -11,7 +11,7 @@ import time
 from typing import Any, get_args
 
 from musicops.actions import ActionContext, ActionFailure, StagedLyricsInput, VmomoQuality
-from musicops.identity import compare_track_identities, identity_compatible as _identity_compatible
+from musicops.identity import compare_track_identities, identity_compatible as _identity_compatible, title_parts
 from musicops.library import LibraryInspector
 from musicops.agent_translation import assemble_bilingual_lrc, validate_canonical_sha256
 from musicops.resource_refs import cover_resource, lyrics_resource, succeeded_source
@@ -296,28 +296,38 @@ def _metadata_manifest_for_staging(context: ActionContext, model: Any) -> tuple[
     return manifest, matching[0], result.get("cover") or {}
 
 
-def _content_rating_for_staging(context: ActionContext, model: Any, *, source_record: Any) -> dict[str, Any]:
+def _content_rating_for_staging(context: ActionContext, model: Any, *, source_record: Any, track: dict[str, Any]) -> dict[str, Any]:
     candidate = dict((source_record.metadata or {}).get("candidate") or {})
     original_title = str(candidate.get("title") or "")
-    title_is_explicit = bool(re.search(r"\bexplicit\b", original_title, flags=re.IGNORECASE))
-    if title_is_explicit:
-        if model.content_rating != "explicit":
-            raise ActionFailure("vmomo_explicit_title_requires_explicit_rating")
-        return {
-            "value": "explicit",
-            "source": "vmomo_original_title",
-            "original_title": original_title,
-            "reason": model.content_rating_reason or "Vmomo original title contains Explicit",
-        }
-
+    media_title = source_record.metadata.get("media_title")
+    if "media_title" not in source_record.metadata:
+        # P0 kept the document description only on the source Operation.
+        fetch = context.store.get_operation(source_record.source_operation_id)
+        if fetch and fetch.action == "download.fetch" and fetch.status == "succeeded":
+            result = fetch.result or {}
+            if (result.get("temporary_file") or {}).get("temporary_file_id") == source_record.id:
+                media_title = ((result.get("media_description") or {}).get("declared") or {}).get("title")
+    markers = {
+        "candidate": title_parts(original_title)[1],
+        "media": title_parts(media_title)[1],
+        "default_media": source_record.metadata.get("default_marker") or "",
+        "canonical": title_parts(track.get("title"))[1],
+    }
+    conflict = len(set(markers.values()) - {""}) > 1
     if not model.content_rating_stt_operation_id:
+        if model.content_rating == "explicit" and markers["candidate"] == "explicit" and not conflict:
+            return {
+                "value": "explicit", "source": "vmomo_original_title",
+                "original_title": original_title, "markers": markers,
+                "reason": model.content_rating_reason or "Vmomo original title marked Explicit",
+            }
         if model.content_rating != "unknown":
-            raise ActionFailure("content_rating_stt_required")
+            raise ActionFailure("content_rating_stt_required", detail={"markers": markers, "conflict": conflict})
         return {
-            "value": "unknown", "source": "not_checked",
+            "value": "unknown", "source": "not_checked", "markers": markers,
             "reason": model.content_rating_reason or "No decisive rating evidence; STT not requested",
             "original_title": original_title,
-            "warnings": [{"code": "content_rating_unknown", "detail": "STT not requested"}],
+            "warnings": [{"code": "content_rating_unknown", "markers": markers, "conflict": conflict}],
         }
     operation = _require_record(context, model.content_rating_stt_operation_id, actions={"audio.transcribe"})
     if str(operation.input.get("purpose") or "content_rating_stt") != "content_rating_stt":
@@ -328,9 +338,15 @@ def _content_rating_for_staging(context: ActionContext, model: Any, *, source_re
         raise ActionFailure("content_rating_stt_not_terminal", detail={"status": operation.status})
     if model.content_rating in {"explicit", "clean"} and operation.status != "succeeded":
         raise ActionFailure("content_rating_stt_not_succeeded")
+    result = operation.result or {}
+    evidence = result.get("evidence") or []
+    if result.get("audio_sha256") and result["audio_sha256"] != source_record.sha256:
+        raise ActionFailure("content_rating_stt_source_mismatch")
     succeeded_evidence = [
-        row for row in list((operation.result or {}).get("evidence") or [])
-        if row.get("status") == "succeeded" and str(row.get("transcript") or "").strip()
+        row for row in evidence
+        if isinstance(row, dict) and row.get("status") == "succeeded"
+        and isinstance(row.get("transcript"), str) and row["transcript"].strip()
+        and (not row.get("audio_sha256") or row["audio_sha256"] == source_record.sha256)
     ]
     if model.content_rating in {"explicit", "clean"} and not succeeded_evidence:
         raise ActionFailure("content_rating_positive_stt_evidence_required")
@@ -339,6 +355,11 @@ def _content_rating_for_staging(context: ActionContext, model: Any, *, source_re
     return {
         "value": model.content_rating,
         "source": "bounded_stt",
+        "markers": markers,
+        "warnings": [{"code": "content_rating_conflict", "markers": markers}]
+        if conflict or (model.content_rating != "unknown" and any(
+            marker and marker != model.content_rating for marker in markers.values()
+        )) else [],
         "operation_id": operation.id,
         "operation_status": operation.status,
         "purpose": "content_rating_stt",
@@ -370,7 +391,7 @@ def _resolve_download_ref(context: ActionContext, model: Any) -> Any:
         raise ActionFailure("download_reference_binding_mismatch", detail={"operation_id": source.id, "temporary_file_id": record.id})
     for field, expected in derived.items():
         supplied = str(getattr(model, field) or "")
-        if supplied and supplied.lower() != expected.lower():
+        if supplied and (supplied.lower() if field == "manifest_sha256" else supplied) != expected:
             raise ActionFailure("download_reference_conflict", detail={"field": field, "operation_id": source.id})
     return model.model_copy(update=derived)
 
@@ -437,7 +458,7 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
     else:
         lyrics, lyrics_audit = _lyrics_for_staging(context, model.lyrics, track=track)
         lyrics_semantics = None
-    content_rating = _content_rating_for_staging(context, model, source_record=source)
+    content_rating = _content_rating_for_staging(context, model, source_record=source, track=track)
     cover_data = b""
     cover_media_type = ""
     cover_status = str(cover_payload.get("status") or "unavailable")
@@ -580,14 +601,16 @@ def _require_staged_record(context: ActionContext, staged_file_id: str) -> tuple
 
 def preview_staged_import(context: ActionContext, model: Any) -> dict[str, Any]:
     record, path, audit = _require_staged_record(context, model.staged_file_id)
-    record = context.store.renew_temporary_file(record.id, ttl_seconds=30 * 24 * 60 * 60)
     target_file_path = str(audit.get("target_file_path") or "")
     manifest_sha256 = str(audit.get("manifest_sha256") or "").lower()
-    if model.target_file_path != target_file_path:
+    if not target_file_path or not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
+        raise ActionFailure("staged_binding_invalid")
+    if model.target_file_path is not None and model.target_file_path != target_file_path:
         raise ActionFailure("staged_target_path_mismatch", detail={"expected": target_file_path, "actual": model.target_file_path})
-    if model.manifest_sha256.lower() != manifest_sha256:
+    if model.manifest_sha256 is not None and model.manifest_sha256.lower() != manifest_sha256:
         raise ActionFailure("staged_manifest_sha256_mismatch")
 
+    record = context.store.renew_temporary_file(record.id, ttl_seconds=30 * 24 * 60 * 60)
     target_before = context.library_inspector.file_snapshot(target_file_path)
     idempotent = bool(target_before.get("exists")) and str(target_before.get("sha256") or "") == record.sha256
     if target_before.get("exists") and not idempotent:
@@ -677,6 +700,18 @@ def _consume_temporary_file(context: ActionContext, temporary_file_id: str) -> N
     context.store.mark_temporary_deleted(record.id)
 
 
+def bind_staged_target(context: ActionContext, operation: OperationRecord, model: Any) -> Any:
+    """Resolve the approved write lock before execution, including ID-only requests."""
+    items = _approval_preview(context, operation).get("items") or []
+    if len(items) != 1 or items[0].get("staged_file_id") != model.staged_file_id:
+        raise ActionFailure("approval_preview_invalid")
+    row = items[0]
+    return model.model_copy(update={
+        "target_file_path": model.target_file_path or row.get("target_file_path"),
+        "manifest_sha256": model.manifest_sha256 or row.get("manifest_sha256"),
+    })
+
+
 def publish_staged_import(context: ActionContext, operation: OperationRecord, model: Any) -> dict[str, Any]:
     preview = _approval_preview(context, operation)
     items = preview.get("items") or []
@@ -684,9 +719,13 @@ def publish_staged_import(context: ActionContext, operation: OperationRecord, mo
         raise ActionFailure("approval_preview_invalid")
     row = items[0]
     record, path, audit = _require_staged_record(context, model.staged_file_id)
-    if model.target_file_path != str(row.get("target_file_path") or ""):
+    if row.get("staged_file_id") != record.id:
+        raise ActionFailure("approval_preview_invalid")
+    if (not model.target_file_path or model.target_file_path != audit.get("target_file_path")
+            or model.target_file_path != row.get("target_file_path")):
         raise ActionFailure("approval_target_path_mismatch")
-    if model.manifest_sha256.lower() != str(row.get("manifest_sha256") or "").lower():
+    if (not model.manifest_sha256 or model.manifest_sha256.lower() != audit.get("manifest_sha256")
+            or model.manifest_sha256.lower() != row.get("manifest_sha256")):
         raise ActionFailure("approval_manifest_sha256_mismatch")
     if record.sha256 != str((row.get("staged_file") or {}).get("sha256") or ""):
         raise ActionFailure("stale_staged_source")

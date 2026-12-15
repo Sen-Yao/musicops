@@ -479,3 +479,19 @@ def test_optional_supplement_failure_retains_primary(failure):
     assert result["manifest"]["date"] == "1996-03-28"
     assert result["warnings"][0]["code"] == "supplemental_source_skipped"
     assert len(result["sources"]) == 1
+
+
+def test_supplement_keeps_version_evidence_across_display_variants():
+    client = MetadataProviderClient(providers=["musicbrainz", "netease"])
+    primary = _provider_manifest("musicbrainz", date="")
+    other = _provider_manifest("netease", date="1996")
+    primary["album"], other["album"] = "Part One", "Part--One"
+    primary["tracks"][0]["title"] = "淚海 (Explicit)"
+    assert client._manifests_compatible(primary, other)[0]
+    merged = client._apply_supplemental(primary, other, ["title", "date"])
+    assert merged["tracks"][0]["title"] == "淚海 (Explicit)"
+    assert merged["date"] == "1996"
+    other["tracks"][0]["title"] = "泪海 [Clean]"
+    assert not client._manifests_compatible(primary, other)[0]
+    primary["external_ids"] = other["external_ids"] = {"upc": "123"}
+    assert not client._manifests_compatible(primary, other)[0]

@@ -13,7 +13,10 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from musicops.identity import artist_identity_compatible, compare_track_identities, identity_compatible as _identity_compatible
+from musicops.identity import (
+    album_key, artist_identity_compatible, compare_track_identities, compare_versions,
+    identity_compatible as _identity_compatible, title_parts,
+)
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
 from musicops.masked_lyrics import MASK_PATTERN, resolve_masked_lyrics
@@ -380,7 +383,7 @@ class DownloadInspectInput(ActionInput):
         default="default", description="default observes the ordinary click; an explicit label also clicks that displayed control.",
     )
     expected_album: str = Field(
-        default="", max_length=500, description="Optional expected album; all selected media must carry a compatible Vmomo album claim.",
+        default="", max_length=500, description="Compare declared albums when present. Missing album evidence cannot disambiguate candidates.",
     )
     timeout: int = Field(default=30, ge=10, le=120, description="Total observation deadline in seconds.")
 
@@ -419,7 +422,7 @@ class DownloadFetchInput(ActionInput):
     manifest_sha256: str = Field(default="", max_length=64, description="Required for normalized_staged.")
     provider_track_id: str = Field(default="", max_length=200, description="Required for normalized_staged.")
     keywords: list[str] = Field(default_factory=list, max_length=20)
-    expected_album: str = Field(default="", max_length=500, description="Optional Vmomo album identity evidence used to constrain the selected media.")
+    expected_album: str = Field(default="", max_length=500, description="Compare declared albums when present. A conflicting claim blocks transfer.")
     timeout: int = Field(
         default=300,
         ge=30,
@@ -779,8 +782,8 @@ class StagedImportPrepareInput(ActionInput):
 
 class StagedImportInput(ActionInput):
     staged_file_id: str = Field(min_length=1, max_length=200)
-    target_file_path: str = Field(min_length=1, max_length=2000)
-    manifest_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    target_file_path: str | None = Field(default=None, min_length=1, max_length=2000)
+    manifest_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
 
 
 def _canonical_json(value: Any) -> str:
@@ -933,7 +936,7 @@ def _album_diagnose(context: ActionContext, _operation: OperationRecord, model: 
     manifest_source = None
     if model.metadata_operation_id:
         manifest, digest = release_manifest(context, model.metadata_operation_id)
-        if identity_key(manifest.get("album")) != identity_key(model.album) or (
+        if album_key(manifest.get("album")) != album_key(model.album) or (
             model.artist and identity_key(manifest.get("album_artist")) != identity_key(model.artist)
         ):
             raise ActionFailure("resource_metadata_album_mismatch", detail={"operation_id": model.metadata_operation_id})
@@ -1446,13 +1449,17 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
         total_budget_seconds=model.timeout,
     )
     if inspected is not None:
-        from musicops.identity import identity_key
-
         if inspected["candidate"] != expected_candidate:
             raise ActionFailure("inspect_reference_binding_mismatch", detail={"operation_id": model.inspect_ref})
         selected = inspected["selected_media"]
-        album = selected["declared"]["album"]
-        if expected_album and (not album or identity_key(expected_album) != identity_key(album)):
+        # Re-evaluate even pre-upgrade inspections under the current version policy.
+        comparison = compare_track_identities({**expected_candidate, "album": expected_album}, selected["declared"])
+        if not comparison["compatible"]:
+            field = "expected_album" if comparison["fields"]["album"]["status"] == "mismatch" else "identity"
+            raise ActionFailure("inspect_reference_conflict", detail={
+                "field": field, "operation_id": model.inspect_ref, "comparison": comparison,
+            })
+        if expected_album and expected_candidate.get("same_name_indexes") and not selected["declared"].get("album"):
             raise ActionFailure("inspect_reference_conflict", detail={"field": "expected_album", "operation_id": model.inspect_ref})
         if not media_matches_keywords(selected, model.keywords):
             raise ActionFailure("inspect_reference_conflict", detail={"field": "keywords", "operation_id": model.inspect_ref})
@@ -1478,6 +1485,16 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
     if media_msg_id <= 0:
         raise ActionFailure("download_media_id_missing", detail=requested)
     quality_selection = dict(requested.get("quality_selection") or {})
+    media_title = ((requested.get("selected_media") or {}).get("declared") or {}).get("title")
+    default_marker = requested.get("default_marker", "")
+    if inspected and "default_marker" not in inspected and model.vmomo_quality != "default":
+        # P0 recorded the selected menu ID and the observed default documents.
+        for row in inspected.get("default_media_candidates") or []:
+            if row.get("media_msg_id") == quality_selection.get("quality_menu_msg_id"):
+                default_marker = title_parts((row.get("declared") or {}).get("title"))[1]
+    version = compare_versions(default_marker, title_parts(media_title)[1])
+    if version["status"] == "conflict":
+        raise ActionFailure("media_content_version_conflict", detail={"default_to_selected": version})
     candidate = dict(requested.get("candidate") or {})
     candidate_identity = dict(requested.get("candidate_identity") or {})
     provider_labels = list(requested.get("provider_labels") or [])
@@ -1605,6 +1622,8 @@ def _download_fetch(context: ActionContext, operation: OperationRecord, model: D
                 "provider": "vmomo",
                 **({"inspect_ref": model.inspect_ref} if inspected else {}),
                 "media_msg_id": media_msg_id,
+                "media_title": media_title,
+                "default_marker": default_marker,
                 "search_msg_id": search_msg_id,
                 "candidate_index": model.candidate_index,
                 "vmomo_quality": model.vmomo_quality,
@@ -2330,7 +2349,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "download.search": {
         "summary": "Search Vmomo, the sole audio acquisition provider, or explicitly turn one page.",
         "preconditions": [
-            "For ordinary acquisition, check the local library first when the track identity is known.",
+            "Check known tracks with navidrome.search first. An index miss is inconclusive. Reserve complete tag scans for deliberate audits.",
             "Set query for a fresh first page or page for one explicit previous/next step.",
         ],
         "side_effects": ["Sends a Telegram search or clicks one paging control, which may invalidate prior page bindings."],
@@ -2349,12 +2368,14 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "summary": "Observe one bound Vmomo candidate and optionally one displayed quality label without transferring audio.",
         "preconditions": [
             "Use a succeeded download.search operation ID and candidate_ref from its result.",
+            "For same-name candidates, an expected album must be confirmed. Otherwise a missing album gives no supporting evidence.",
             "Use when the user requests candidate or quality evidence. For an explicit quality, use its exact advertised tier.",
         ],
         "dependencies": ["Use the candidate_ref from the search operation for each inspection."],
         "returns": [
             "For attributable reusable media, pass inspect_ref to download.fetch before inspect_ref_expires_at (Unix seconds).",
             "candidate_identity, quality_selection, interactions, and audio_transferred=false",
+            "Check album_evidence and content_version on media candidates. Missing markers are inconclusive. Opposite markers block selection.",
             "default_media_candidates, optional quality_media_candidates, and selected_media if attributable",
             "media file descriptors, declared duration sources and estimated average data rates; verified_audio is null",
             "Attribution failure leaves availability unknown. Review error.detail, including retry_after_seconds, before any new interaction.",
@@ -2371,7 +2392,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "preconditions": [
             "Prefer inspect_ref from the accepted download.inspect result. It binds one exact document and tier. A displayed button alone cannot select a tier.",
             "Without inspect_ref, supply candidate_index and vmomo_quality plus a versioned search binding. audio_only requires search_msg_id. normalized_staged requires search_operation_id.",
-            "normalized_staged always requires metadata_operation_id, manifest_sha256 and provider_track_id. The canonical album constrains selection unless expected_album is supplied.",
+            "normalized_staged always requires metadata_operation_id, manifest_sha256 and provider_track_id. Compare any declared album against expected_album or the canonical album.",
         ],
         "side_effects": ["Transfers to temporary storage. Only the path without inspect_ref clicks Vmomo controls."],
         "dependencies": [
@@ -2388,6 +2409,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "summary": "Create normalized staged bytes from one downloaded temporary audio file.",
         "preconditions": [
             "The download must be normalized_staged and its temporary source must still be available. Supply download_ref from a succeeded download.fetch to reuse its verified temporary file and manifest binding, or provide the legacy explicit binding fields.",
+            "An unopposed Vmomo Explicit title marker supports explicit. Use unknown for uncertainty. For a contrary rating supply bound content_rating_stt_operation_id and a reason based on positive audio evidence.",
             "Supply exactly one of lyrics or lyrics_source. Use a library_file lyrics_source with a specific tag or hash when needed to preserve selected embedded text.",
             "For original lyrics, supply status=original and source_operation_id from lyrics.fetch; omit source_sha256 and translated_lines.",
             "For translated lyrics, supply status=translated, source_operation_id, canonical source_sha256 and translated_lines; source binding is verified.",
@@ -2396,11 +2418,10 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "Use album_artist_override only for the explicitly chosen staged album artist. The manifest digest and bound provider track remain the same.",
         ],
         "dependencies": ["download_ref is bound to one succeeded download.fetch Operation. The server rechecks its temporary-file kind, source operation, expiry, hash and metadata binding. Explicit fields that conflict with the reference are rejected."],
-        "returns": ["staged_file.id, target_file_path, staged hash, canonical metadata, resource semantics audit and warnings"],
+        "returns": ["staged_file.temporary_file_id, target_file_path, staged hash, canonical metadata, resource semantics audit and warnings"],
         "example": {
             "input": {
-                "temporary_file_id": "temp_example", "metadata_operation_id": "op_example_metadata",
-                "manifest_sha256": "1" * 64, "provider_track_id": "example-track",
+                "download_ref": "op_example_normalized_fetch",
                 "lyrics": {"status": "original", "source_operation_id": "op_example_lyrics"},
                 "content_rating": "unknown", "content_rating_reason": "No authoritative rating evidence",
             },
@@ -2410,8 +2431,8 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "library.import": {
         "summary": "Publish one server-generated staged artifact after collision and policy checks.",
-        "preconditions": ["Use the exact staged_file.id and target_file_path returned by library.import.prepare."],
-        "dependencies": ["Use manifest_sha256 from the same metadata.fetch evidence."],
+        "preconditions": ["Set staged_file_id to library.import.prepare result.staged_file.temporary_file_id."],
+        "dependencies": ["The server derives the target and manifest from staging. Optional target_file_path and manifest_sha256 must agree."],
         "returns": ["verified publication result, read-back facts, and Navidrome refresh status"],
     },
     "library.update_metadata": {

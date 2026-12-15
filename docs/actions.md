@@ -56,8 +56,8 @@ data-handling boundary.
 `library.search` accepts either the existing `query` string or a structured
 `title` and `artist` pair. Structured matching compares the normalized title
 and artist tags separately. Default `match_mode: "all"` returns matching
-files up to the requested limit. Use `match_mode: "any"` for a
-download-preflight existence check. It tries filename candidates first and
+files up to the requested limit. For bounded physical lookup use
+`scope: "locate"` and `match_mode: "any"`. It tries filename candidates and
 verifies their tags. The result reports `match_status` as
 `found`, `not_found`, or `inconclusive`. An absence decision requires
 `search_exhaustive: true` with no warning or partial scan state.
@@ -135,21 +135,26 @@ for transport recovery.
 
 The normal import path is:
 
-1. Run `library.search` with `match_mode: "any"` before remote metadata or
-   audio acquisition when the requested identity is sufficient. A verified
-   `found` result can return the existing file without downloading audio.
+1. Start with a bounded `navidrome.search` by title and artist. Confirm a
+   relevant hit with `library.read` by song ID when live evidence matters.
+   An index miss leaves physical presence unknown. Reserve `scope=complete`
+   tag scans for deliberate audits.
 2. Select one canonical release with `metadata.search` and `metadata.fetch`
    only when acquisition remains necessary.
-3. Run `download.search`, then call `download.fetch` with its operation ID,
-   candidate index, and the selected canonical metadata operation/manifest/track.
+3. Use `download.search` and select a recording. Prefer `inspect_ref` from
+   an accepted `download.inspect` when available. Otherwise supply the current
+   candidate binding and quality. Both routes to `download.fetch` require the
+   canonical metadata operation, manifest digest and track ID for normalized import.
 4. Resolve content rating and best-effort lyrics/translation/cover evidence.
 5. Call `library.import.prepare` with the successful `download.fetch` Operation
    ID as `download_ref` to create one normalized staged artifact. The download
    result exposes the file ID as `temporary_file.temporary_file_id`. The server
    revalidates the temporary file and its manifest binding. The four explicit
    binding fields remain supported for callers that supply them directly.
-6. Submit `library.import`; when the response requires approval, review and
-   approve exactly that server-generated artifact.
+6. Submit `library.import` with `staged_file_id` from
+   `staged_file.temporary_file_id`. The server binds the path and digest in
+   the preview. Legacy `target_file_path` and `manifest_sha256` are optional
+   assertions. Review the exact artifact when the policy requires approval.
 7. Inspect the publication read-back. Run `navidrome.verify` with
    `expected_present: true` when playback visibility is requested or when
    troubleshooting indexing.
@@ -173,10 +178,21 @@ audio after seven days. `library.add` is an explicit audio-only legacy path.
 
 The selected search candidate's comparison with canonical metadata remains
 advisory and is recorded through import review. To transfer the file, MusicOps
-also verifies media attribution against that candidate. When an expected album
-is available, the media needs a compatible Vmomo album claim. An explicit
-`expected_album` can capture the provider's display identity when it differs
-from the canonical album. Candidate binding, manifest and file hashes, target
+also verifies media attribution against that candidate. Compare any declared
+album with `expected_album` or the canonical album. Spacing and repeated
+dash separators can be equivalent. Missing albums provide no evidence for
+disambiguation. For same-name candidates an expected album must be
+confirmed, even on a reply to the search page. Without an album match,
+tier changes need direct association. Competing messages still count.
+
+A missing title marker carries no Clean or Explicit claim. Opposite candidate
+and document markers block selection. A Vmomo candidate marked `(Explicit)`
+or `[Explicit]` supports `explicit` unless contradicted. A contrary canonical
+marker disables this default. Use `unknown` for uncertainty or provide
+`content_rating_stt_operation_id` for this file and a reason explaining the
+positive evidence. A missing word alone cannot prove censorship.
+
+Candidate binding, manifest and file hashes, target
 collision checks, and the configured execution policy remain mandatory.
 
 ## Lyrics And Metadata

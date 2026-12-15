@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from musicops.identity import artist_identity_compatible, identity_key as _identity_key, simplify_chinese
+from musicops.identity import album_key, artist_identity_compatible, simplify_chinese, title_parts
 
 
 DEFAULT_MUSICBRAINZ_API = "https://musicbrainz.org/ws/2"
@@ -945,11 +945,12 @@ class MetadataProviderClient:
             return False, "track_count_mismatch"
         primary_upc = str((primary.get("external_ids") or {}).get("upc") or "")
         supplemental_upc = str((supplemental.get("external_ids") or {}).get("upc") or "")
-        if primary_upc and supplemental_upc:
-            return (primary_upc == supplemental_upc, "upc_mismatch" if primary_upc != supplemental_upc else "upc_match")
-        if _identity_key(primary.get("album")) != _identity_key(supplemental.get("album")):
+        shared_upc = bool(primary_upc and supplemental_upc)
+        if shared_upc and primary_upc != supplemental_upc:
+            return False, "upc_mismatch"
+        if not shared_upc and album_key(primary.get("album")) != album_key(supplemental.get("album")):
             return False, "album_mismatch"
-        if not artist_identity_compatible(primary.get("album_artist"), supplemental.get("album_artist")):
+        if not shared_upc and not artist_identity_compatible(primary.get("album_artist"), supplemental.get("album_artist")):
             return False, "album_artist_mismatch"
         primary_tracks = self._tracks_by_position(primary)
         supplemental_tracks = self._tracks_by_position(supplemental)
@@ -957,11 +958,17 @@ class MetadataProviderClient:
             return False, "track_positions_mismatch"
         for position, primary_track in primary_tracks.items():
             supplemental_track = supplemental_tracks[position]
-            if _identity_key(primary_track.get("title")) != _identity_key(supplemental_track.get("title")):
+            title, marker = title_parts(primary_track.get("title"))
+            other_title, other_marker = title_parts(supplemental_track.get("title"))
+            if marker and other_marker and marker != other_marker:
+                return False, f"track_version_conflict:{position[0]}:{position[1]}"
+            if shared_upc:
+                continue
+            if title != other_title:
                 return False, f"track_title_mismatch:{position[0]}:{position[1]}"
             if not artist_identity_compatible(primary_track.get("artist"), supplemental_track.get("artist")):
                 return False, f"track_artist_mismatch:{position[0]}:{position[1]}"
-        return True, "exact_metadata_match"
+        return True, "upc_match" if shared_upc else "compatible_metadata_match"
 
     def _apply_supplemental(
         self,
@@ -981,7 +988,9 @@ class MetadataProviderClient:
             position = (_positive_int(track.get("disc_number"), 1), _positive_int(track.get("track_number"), 0))
             source_track = supplemental_tracks[position]
             if "title" in fields:
-                track["title"] = source_track.get("title")
+                # Missing evidence must not erase a known canonical version.
+                if not title_parts(track.get("title"))[1] or title_parts(source_track.get("title"))[1]:
+                    track["title"] = source_track.get("title")
             if "artist" in fields:
                 track["artist"] = source_track.get("artist")
             if "album" in fields:
