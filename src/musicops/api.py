@@ -22,6 +22,9 @@ from musicops.actions import (
     ActionContext,
     ActionFailure,
     _check_bound_source,
+    _approval_for,
+    bind_mutation_targets,
+    REFERENCE_TARGET_ACTIONS,
     _resolved_update_lyrics,
     _snapshot_matches,
     build_registry,
@@ -240,6 +243,8 @@ def create_app(
                 from musicops.normalized_import import bind_staged_target
 
                 model = bind_staged_target(context, operation, model)
+            elif action.name in REFERENCE_TARGET_ACTIONS:
+                model = bind_mutation_targets(model, _approval_for(context, operation))
         except ActionFailure as exc:
             store.finish(operation.id, status=OperationStatus.FAILED.value, error=exc.to_dict(), worker_id=worker_id)
             return
@@ -854,6 +859,7 @@ def create_app(
                 item.get("resource_source") for item in items
             ):
                 model = registry[approval.action].input_model.model_validate(approval.input)
+                model = bind_mutation_targets(model, approval_dict["preview"])
                 for item, preview in zip(model.items, items, strict=True):
                     if not preview.get("resource_source"):
                         continue

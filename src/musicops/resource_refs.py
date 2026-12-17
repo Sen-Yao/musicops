@@ -374,7 +374,7 @@ def _index_record_changed(previous: dict[str, Any], current: dict[str, Any]) -> 
     )
 
 
-def read_library_track(context: ActionContext, model: Any) -> dict[str, Any]:
+def read_library_track(context: ActionContext, model: Any, *, internal_file_version: bool = False) -> dict[str, Any]:
     library = context.library_inspector
     navidrome = context.navidrome_client
     include = set(model.include)
@@ -390,6 +390,9 @@ def read_library_track(context: ActionContext, model: Any) -> dict[str, Any]:
         result["metadata_read_count"] = len(cache)
         if evidence is not None:
             projected = {key: value for key, value in evidence.items() if key not in {"identity_artists", "resolved_path"}}
+            if internal_file_version:
+                # Used only within one submission; never expose inode/device data in public results.
+                projected["_verified_file_version"] = cache[evidence["file_path"]][0]
             if "metadata" not in include:
                 projected["metadata"] = {}
                 projected.pop("date_tags", None)
@@ -460,7 +463,10 @@ def read_library_track(context: ActionContext, model: Any) -> dict[str, Any]:
     if song is None:
         return finish("index_id_missing")
     result["index_record"] = song
-    if song.get("id") != song_id or (previous is not None and _index_record_changed(previous, song)):
+    if song.get("id") != song_id or (previous is not None and (
+        _index_record_changed(previous, song)
+        or (internal_file_version and _index_path(previous) != _index_path(song))
+    )):
         return finish("index_identity_changed")
     size = song.get("size")
     if type(size) is not int or size <= 0:
@@ -512,6 +518,48 @@ def read_library_track(context: ActionContext, model: Any) -> dict[str, Any]:
     evidence = next(iter(matches.values()))
     result["index_audio_comparison"] = _index_audio_comparison(song, evidence)
     return finish("verified", evidence)
+
+
+def snapshot_selected_target(context: ActionContext, source: Any) -> tuple[str, dict[str, Any]]:
+    """Bind a retained, verified search member to the existing approval snapshot."""
+    from musicops.actions import LibraryReadInput
+
+    read = read_library_track(
+        context, LibraryReadInput(source=source, include=["metadata"]), internal_file_version=True,
+    )
+    path = read.get("file_path")
+    version = read.get("_verified_file_version")
+    if read.get("match_status") != "found" or not path or version is None:
+        raise ActionFailure("resource_target_unconfirmed", detail={
+            "operation_id": source.operation_id, "member": source.member,
+            "location_status": read.get("location_status"),
+        })
+    library = context.library_inspector
+    try:
+        resolved = library._resolve(path)
+        if _file_version(resolved) != version:
+            raise ActionFailure("resource_target_changed")
+        snapshot = library.file_snapshot(path)
+        if resolved.relative_to(library.library_root).as_posix() != path or library._resolve(path) != resolved or _file_version(resolved) != version:
+            raise ActionFailure("resource_target_changed")
+    except (OSError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, ActionFailure):
+            raise
+        raise ActionFailure("resource_target_changed") from exc
+    if not snapshot.get("ok") or not snapshot.get("exists") or not snapshot.get("sha256"):
+        raise ActionFailure("resource_target_unconfirmed")
+    snapshot["selected_file_version_sha256"] = _digest(_canonical_json(version).encode("utf-8"))
+    return path, snapshot
+
+
+def selected_target_version_matches(context: ActionContext, path: str, expected: str) -> bool:
+    try:
+        library = context.library_inspector
+        resolved = library._resolve(path)
+        return (resolved.relative_to(library.library_root).as_posix() == path
+                and _digest(_canonical_json(_file_version(resolved)).encode("utf-8")) == expected)
+    except (ValueError, OSError, RuntimeError):
+        return False
 
 
 def _index_audio_comparison(song: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:

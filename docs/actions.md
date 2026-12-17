@@ -53,19 +53,56 @@ is `none`, `explicit_intent_sufficient`, or
 `explicit_preview_approval`. Configured processor actions identify their
 data-handling boundary.
 
-`library.search` accepts either the existing `query` string or a structured
-`title` and `artist` pair. Structured matching compares the normalized title
-and artist tags separately. Default `match_mode: "all"` returns matching
-files up to the requested limit. For bounded physical lookup use
-`scope: "locate"` and `match_mode: "any"`. It tries filename candidates and
-verifies their tags. The result reports `match_status` as
-`found`, `not_found`, or `inconclusive`. An absence decision requires
-`search_exhaustive: true` with no warning or partial scan state.
+### Ordinary discovery and direct selection
+
+Use one ordinary music search, `navidrome.search` with `query` (title, artist,
+album, or partial keywords). It returns Navidrome candidates without a physical
+tag scan, including e.g. Explicit suffix variants. The provider controls
+recall and order; typo tolerance is not guaranteed. Refine a query only when
+the candidates are insufficient. A miss describes the index, not every disk file.
+
+Choose a returned song ID. Use the indexed properties for routine questions
+when labeled as index evidence; use `library.read` with `source` (the search
+Operation ID and member ID) for live data such as lyrics. Do not repeat an
+exact search or locate the file first.
+
+For explicit edits to metadata, lyrics or cover, each patch/item can use:
+
+```json
+{
+  "target": {"operation_id": "op_search", "member": "returned-song-id"},
+  "fields": {"album": "Example Album"}
+}
+```
+
+This is an item for `library.update_metadata`. For lyrics or cover supply
+the respective existing payload instead of `fields`. The server verifies
+the retained member, pins a live relative path and hash in the approval
+preview, then uses that fixed path for resource locking and execution.
+No automatic re-search or rebinding occurs at approval/execution. Existing
+`file_path` inputs remain supported; supply exactly one selector.
+Permanent deletion and moves still require confirmed explicit paths.
 
 `navidrome.search` returns index evidence with `path_kind: "index_record"`.
 Indexed paths can be stale. The result rows provide `bitRate` in kbps,
 `samplingRate` in Hz, `bitDepth` in bits per sample, `suffix`, `size` in bytes,
 `duration` in seconds, and `path`. Unavailable audio properties are null.
+Audio filtering, bitrate sorting and album-ID lookup remain available.
+Legacy title/artist/album fields still impose exact normalized equality,
+but are deprecated in ordinary discovery and omitted from compact contracts.
+
+`library.search` is a specialist physical-file investigation, not a second
+ordinary search. Its legacy path and index-ID locators remain compatible in the
+full contract; use `library.read` for an already selected song or path. For
+intentional bounded physical lookup use `scope: "locate"` with title and artist.
+Use `scope: "complete"` and `match_mode: "all"` for deliberate tag audits.
+Never automatically escalate a routine index miss into a complete scan.
+A physical absence decision requires `search_exhaustive: true` with no
+warning or partial scan state.
+
+The start topic provides a quick read-only submission/observation contract
+and a combined search/read compact link. The full execution topic remains
+authoritative for writes, approvals and recovery.
 
 `library.read` with `include: ["audio"]` uses a confirmed MusicOps file path
 and returns `audio.evidence_source: "live_file"`, `bitrate_bps`,
@@ -135,8 +172,8 @@ for transport recovery.
 
 The normal import path is:
 
-1. Start with a bounded `navidrome.search` by title and artist. Confirm a
-   relevant hit with `library.read` by song ID when live evidence matters.
+1. Start with ordinary `navidrome.search` using `query` (title and/or artist).
+   Reuse its selected member; read the live file only when that evidence matters.
    An index miss leaves physical presence unknown. Reserve `scope=complete`
    tag scans for deliberate audits.
 2. Select one canonical release with `metadata.search` and `metadata.fetch`

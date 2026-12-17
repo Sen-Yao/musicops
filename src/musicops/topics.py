@@ -8,11 +8,12 @@ TOPICS = {
     "files": (
         "Verify files, missing tracks or duplicates",
         ("library.read", "library.search"),
-        "Use library.read with index_song_id or a known path for one live file. "
-        "An index miss or stale mapping leaves disk presence unknown. Use library.search "
-        "scope=locate for bounded title + artist lookup. Reserve scope=complete with "
-        "match_mode=all for deliberate tag audits. A negative result applies only within "
-        "scope with search_exhaustive=true, partial=false and no metadata errors.",
+        "For routine lookup use navidrome.search with query. Select a returned member; "
+        "use library.read only for requested live properties or file-only information such as lyrics. "
+        "An index miss leaves physical presence unknown; do not automatically scan tags. "
+        "For an intentional physical-file investigation use library.search with explicit scope: "
+        "locate is bounded; complete is a deliberate tag audit. Negative physical evidence "
+        "requires search_exhaustive=true, partial=false and no metadata errors.",
     ),
     "quality": (
         "Compare possible audio upgrades without downloading",
@@ -29,7 +30,7 @@ TOPICS = {
         "Check, copy or update embedded lyrics",
         ("library.read", "library.update_lyrics"),
         'For presence alone read the selected file with include=["lyrics_summary"] and stop. '
-        "For an existing target use library.update_lyrics directly. lyrics_source can "
+        "For an existing target use library.update_lyrics with the selected search member directly. lyrics_source can "
         "copy from a distinct library_file selected by tag or hash, or a successful "
         "lyrics.fetch. Verify text separately from format, language and description.",
     ),
@@ -52,7 +53,7 @@ TOPICS = {
         "Inspect or change artwork",
         ("library.read", "library.update_cover"),
         "For advice only, describe selection and review without writing. Confirm edition "
-        "and target files. Use cover_summary and select a specific image by hash if needed. "
+        "and target files. Use the selected search member as target. Read cover_summary and select a specific image by hash if needed. "
         "An existing target accepts a distinct library_file or metadata_fetch cover_source. "
         "Resolve conflicting artwork before applying changes.",
     ),
@@ -69,7 +70,7 @@ TOPICS = {
     "acquire": (
         "Select and download an authorized recording",
         ("metadata.search", "metadata.fetch", "download.search", "download.inspect", "download.fetch"),
-        "Check for duplicates first. Establish recording, release, mix and version with release "
+        "Check for duplicates using ordinary query search, reusing prior results. Establish recording, release, mix and version with release "
         "IDs and track lists. Resolve material ambiguity. Keep the same manifest across tracks "
         "of one edition. Leave missing optional data unset and report material warnings. "
         "Use Vmomo only. Start with the current page and expand when useful, retaining each "
@@ -116,7 +117,8 @@ TOPICS = {
         "before another write. For an explicitly authorized same-path switch, retain the moved "
         "original as backup through readback and visibility checks. Successful publication "
         "consumes staging and the source download. Use the published file for further edits. "
-        "Recheck visibility separately without resubmitting import.",
+        "Publication already verifies file hash, metadata, lyrics and artwork; do not repeat those reads "
+        "unless investigating a discrepancy. Recheck index visibility separately when relevant, without resubmitting import.",
     ),
     "manage": (
         "Move or permanently delete library files",
@@ -187,10 +189,23 @@ def topic_view(guide: dict[str, Any], topic: str) -> dict[str, Any]:
             **result,
             "purpose": "MusicOps manages the authorized personal music library. Choose only the relevant topic or contract.",
             "find": (
-                "For song lookup or duplicates start with bounded navidrome.search by title and artist. "
-                "An index miss leaves disk presence unknown. Use files for live evidence."
+                "Use navidrome.search with query for ordinary music lookup and duplicates. "
+                "Choose a relevant returned member, including version variants; no exact re-search is needed. "
+                "Indexed audio can answer routine quality questions when labeled as index evidence. "
+                "For live properties or lyrics use library.read. For metadata, lyric or cover edits pass "
+                "the selected search member as target. An index miss leaves physical presence unknown; do not automatically scan files."
             ),
             "lookup": "/actions?names=navidrome.search&view=compact",
+            "lookup_and_read": "/actions?names=navidrome.search,library.read&view=compact",
+            "quick_read": {
+                "submit": guide["submit"],
+                "observe": guide["operations"]["wait"],
+                "active": guide["operations"]["active"],
+                "terminal": guide["operations"]["terminal"],
+                "result": guide["operations"]["result"],
+                "views": {"tracks": guide["operations"]["views"]["tracks"],
+                          "evidence": guide["operations"]["views"]["evidence"]},
+            },
             "topics": {name: {"for": entry[0], "get": topic_path(name)} for name, entry in TOPICS.items()},
             "catalog": guide["discovery"]["catalog"],
             "contracts": "Use compact for selected actions only. Follow full_contract for nested fields, "
@@ -199,7 +214,7 @@ def topic_view(guide: dict[str, Any], topic: str) -> dict[str, Any]:
                       "overwrites, separate explicit authorization for permanent deletion and live "
                       "approval policy throughout. Resolve significant identity or target ambiguity first.",
             "execution": topic_path("execution"),
-            "when_ready": "Read execution for submission, observation, approval or recovery. Protect approval URLs.",
+            "when_ready": "For normal read-only calls quick_read is sufficient. Read execution for writes, approval, cancellation or recovery. Protect approval URLs.",
             "complete_protocol": "/protocol",
         }
     result["start"] = topic_path("start")

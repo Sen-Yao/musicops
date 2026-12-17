@@ -179,18 +179,18 @@ class NoInput(ActionInput):
 
 
 class LibrarySearchInput(ActionInput):
-    index_song_id: str | None = Field(default=None, min_length=1, max_length=500, description="Resolve a current Navidrome song record; a nonmatching path returns unverified candidates.")
-    query: str | None = Field(default=None, min_length=1, max_length=2000, description="Text or a MusicOps file path. Legacy directory/audio paths are exact; use search_mode=text for slash-containing text.")
+    index_song_id: str | None = Field(default=None, min_length=1, max_length=500, json_schema_extra={"deprecated": True}, description="Legacy index locator. Use library.read for a selected song.")
+    query: str | None = Field(default=None, min_length=1, max_length=2000, description="Physical tag-audit text. Use scope=complete for deliberate coverage. Legacy path input remains supported.")
     title: str | None = Field(default=None, min_length=1, max_length=500, description="Exact track title. Supply with artist in place of query.")
     artist: str | None = Field(default=None, min_length=1, max_length=500, description="Exact track artist. Supply with title in place of query.")
     limit: int = Field(default=20, ge=1, le=100)
     max_scanned: int = Field(default=5000, ge=1, le=50000)
     match_mode: Literal["all", "any"] = Field(
         default="all",
-        description="all returns every match. any returns one verified match for existence preflight and may stop early.",
+        description="all returns every match. any may stop after one verified physical match; ordinary discovery uses navidrome.search.",
     )
     search_mode: Literal["exact_path", "bounded", "filename", "text"] | None = Field(
-        default=None, description="Use bounded with title and artist to verify filename candidates. Text permits a recursive tag scan. Exact path checks one path."
+        default=None, json_schema_extra={"deprecated": True}, description="Legacy physical search modes. Prefer explicit scope for audits or library.read for one path."
     )
     scope: Literal["locate", "complete"] | None = Field(
         default=None, description="locate verifies a bounded set of filename candidates; complete requests a physical tag scan. Supply title and artist for locate. Omit only for legacy behavior.",
@@ -300,10 +300,10 @@ class NavidromeTrackFilter(ActionInput):
 
 
 class NavidromeSearchInput(ActionInput):
-    query: str | None = Field(default=None, min_length=1, max_length=500, description="Navidrome free-text discovery.")
-    title: str | None = Field(default=None, min_length=1, max_length=500, description="Match indexed title after normalization.")
-    artist: str | None = Field(default=None, min_length=1, max_length=500, description="Match indexed artist after normalization.")
-    album: str | None = Field(default=None, min_length=1, max_length=500, description="Match indexed album after normalization.")
+    query: str | None = Field(default=None, min_length=1, max_length=500, description="Ordinary music search: title, artist, album or partial keywords. Returns candidates including version variants.")
+    title: str | None = Field(default=None, min_length=1, max_length=500, json_schema_extra={"deprecated": True}, description="Legacy exact normalized title filter. Use query for ordinary discovery.")
+    artist: str | None = Field(default=None, min_length=1, max_length=500, json_schema_extra={"deprecated": True}, description="Legacy exact normalized artist filter. Use query for ordinary discovery.")
+    album: str | None = Field(default=None, min_length=1, max_length=500, json_schema_extra={"deprecated": True}, description="Legacy exact normalized album filter. Use query for ordinary discovery; album_id lists a selected album.")
     album_id: str | None = Field(default=None, min_length=1, max_length=500, description="List the tracks of one indexed album using getAlbum.")
     limit: int = Field(default=20, ge=1, le=100)
     audio: NavidromeTrackFilter | None = Field(default=None, description="Filter indexed audio format and bitrate. May be used without a text query.")
@@ -576,8 +576,18 @@ class MetadataTrackSource(ActionInput):
     fields: list[MetadataSourceField] = Field(min_length=1, max_length=9, description="Only copy these fields from the selected track.")
 
 
-class MetadataPatchItem(ActionInput):
-    file_path: str = Field(min_length=1, max_length=2000)
+class LibraryMutationTarget(ActionInput):
+    file_path: str | None = Field(default=None, min_length=1, max_length=2000, description="Known verified MusicOps relative path.")
+    target: LibraryReadSource | None = Field(default=None, description="Select a member of a succeeded search. The server verifies and pins its live path before approval.")
+
+    @model_validator(mode="after")
+    def validate_mutation_target(self) -> "LibraryMutationTarget":
+        if (self.file_path is None) == (self.target is None):
+            raise ValueError("library_mutation_requires_path_or_target")
+        return self
+
+
+class MetadataPatchItem(LibraryMutationTarget):
     fields: dict[str, Any] = Field(
         default_factory=dict, max_length=20,
         description=("Supported fields: title, artist, album, album_artist, date, release_date, "
@@ -613,8 +623,7 @@ class OperationLyricsSource(ActionInput):
     variant: Literal["canonical", "translated"]
 
 
-class LyricsUpdateItem(ActionInput):
-    file_path: str = Field(min_length=1, max_length=2000)
+class LyricsUpdateItem(LibraryMutationTarget):
     lyrics: str = Field(default="", max_length=500000)
     lyrics_sha256: str = Field(default="", pattern=r"^$|^[0-9a-fA-F]{64}$")
     source_operation_id: str = Field(default="", max_length=200, description="Required for original, translated, and translation_failed; use the succeeded lyrics.fetch Operation ID.")
@@ -654,8 +663,7 @@ class OperationCoverSource(ActionInput):
     operation_id: str = Field(min_length=1, max_length=200)
 
 
-class CoverUpdateItem(ActionInput):
-    file_path: str = Field(min_length=1, max_length=2000)
+class CoverUpdateItem(LibraryMutationTarget):
     cover_base64: str | None = Field(default=None, min_length=1, max_length=20_000_000)
     media_type: Literal["image/jpeg", "image/png"] | None = None
     cover_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
@@ -1851,8 +1859,15 @@ def _preview_item(preview: dict[str, Any], index: int) -> dict[str, Any]:
 
 
 def _snapshot_matches(context: ActionContext, expected: dict[str, Any], file_path: str) -> bool:
+    version = expected.get("selected_file_version_sha256")
+    if version:
+        from musicops.resource_refs import selected_target_version_matches
+
+        if not selected_target_version_matches(context, file_path, version):
+            return False
     current = context.library_inspector.file_snapshot(file_path)
-    return bool(current.get("exists")) == bool(expected.get("exists")) and str(current.get("sha256") or "") == str(expected.get("sha256") or "")
+    matches = bool(current.get("exists")) == bool(expected.get("exists")) and str(current.get("sha256") or "") == str(expected.get("sha256") or "")
+    return matches and (not version or selected_target_version_matches(context, file_path, version))
 
 
 def _finish_batch(context: ActionContext, results: list[dict[str, Any]]) -> ActionResult:
@@ -2054,24 +2069,56 @@ def _staged_import(context: ActionContext, operation: OperationRecord, model: St
     return ActionResult(publish_staged_import(context, operation, model))
 
 
+REFERENCE_TARGET_ACTIONS = {"library.update_metadata", "library.update_lyrics", "library.update_cover"}
+
+
+def bind_mutation_targets(model: BaseModel, preview: dict[str, Any]) -> BaseModel:
+    """Use the path pinned in the preview, never re-resolve a mutable search at execution."""
+    field = "patches" if isinstance(model, UpdateMetadataInput) else "items"
+    bound = []
+    for index, item in enumerate(getattr(model, field)):
+        if item.target is not None:
+            row = _preview_item(preview, index)
+            path = row.get("file_path")
+            before = row.get("before") or {}
+            if (row.get("target_ref") != item.target.model_dump()
+                    or not isinstance(path, str) or not path
+                    or before.get("file_path") != path or not before.get("exists")
+                    or not before.get("sha256")
+                    or not before.get("selected_file_version_sha256")):
+                raise ActionFailure("resource_target_binding_invalid")
+            item = item.model_copy(update={"file_path": path})
+        bound.append(item)
+    return model.model_copy(update={field: bound})
+
+
+def _mutation_target_snapshot(context: ActionContext, item: LibraryMutationTarget) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+    if item.target is None:
+        return item, context.library_inspector.file_snapshot(item.file_path), {}
+    from musicops.resource_refs import snapshot_selected_target
+
+    path, snapshot = snapshot_selected_target(context, item.target)
+    return item.model_copy(update={"file_path": path}), snapshot, {"target_ref": item.target.model_dump()}
+
+
 def build_mutation_preview(context: ActionContext, model: BaseModel, *, action: str) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     if action == "library.update_metadata":
         for item in getattr(model, "patches"):
-            before = context.library_inspector.file_snapshot(item.file_path)
+            item, before, target_binding = _mutation_target_snapshot(context, item)
             fields, source = item.fields, None
             if item.metadata_source:
                 from musicops.resource_refs import metadata_resource
 
                 fields, source = metadata_resource(context, item)
-            row = {"file_path": item.file_path, "before": before, "target": {"metadata": fields}}
+            row = {"file_path": item.file_path, "before": before, "target": {"metadata": fields}, **target_binding}
             if source:
                 row["resource_source"] = source
             rows.append(row)
     elif action == "library.update_lyrics":
         for item in getattr(model, "items"):
+            item, before, target_binding = _mutation_target_snapshot(context, item)
             lyrics, lyrics_sha256, source = _resolved_update_lyrics(context, item)
-            before = context.library_inspector.file_snapshot(item.file_path)
             if source is None:
                 current = context.library_inspector.evidence_for_file(item.file_path, include={"lyrics_text"})
                 current_text = str((current.get("lyrics") or {}).get("text") or "")
@@ -2079,6 +2126,7 @@ def build_mutation_preview(context: ActionContext, model: BaseModel, *, action: 
                     before.setdefault("lyrics", {})["text"] = current_text
             rows.append({
                 **({"resource_source": source} if source else {}),
+                **target_binding,
                 "file_path": item.file_path,
                 "before": before,
                 "warnings": [{"code": "lyrics_masks_preserved"}] if MASK_PATTERN.search(lyrics) else [],
@@ -2091,7 +2139,7 @@ def build_mutation_preview(context: ActionContext, model: BaseModel, *, action: 
             })
     elif action == "library.update_cover":
         for item in getattr(model, "items"):
-            before = context.library_inspector.file_snapshot(item.file_path)
+            item, before, target_binding = _mutation_target_snapshot(context, item)
             if item.cover_source:
                 from musicops.resource_refs import cover_resource
 
@@ -2099,13 +2147,14 @@ def build_mutation_preview(context: ActionContext, model: BaseModel, *, action: 
                     context, item.cover_source, target_file_path=item.file_path, validate_image=True,
                 )
                 rows.append({
-                    "file_path": item.file_path, "before": before, "resource_source": source,
+                    "file_path": item.file_path, "before": before, "resource_source": source, **target_binding,
                     "target": {"cover_sha256": source["sha256"], "media_type": media_type},
                 })
             else:
                 rows.append({
                     "file_path": item.file_path,
                     "before": before,
+                    **target_binding,
                     "target": {
                         "cover_sha256": item.cover_sha256.lower(),
                         "media_type": item.media_type,
@@ -2250,12 +2299,12 @@ def build_registry() -> dict[str, Action]:
 
 _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.search": {
-        "summary": "Locate live library files or explicitly search their tags for completeness.",
+        "summary": "Specialist physical-file audit or legacy locator (not ordinary song search).",
         "preconditions": [
-            "For indexed discovery use navidrome.search. For one known path, song ID, or retained result member, use library.read.",
+            "Use navidrome.search with query for all ordinary discovery, then operate on the selected member. For one known path or song ID use library.read directly; do not locate it again.",
             "scope=locate requires title and artist. Directory enumeration selects filename candidates; up to max_tag_reads have their tags checked. A miss is inconclusive because other filenames are outside this evidence scope.",
             "scope=complete requires match_mode=all. It can read every eligible audio file within the library's searchable directories, up to max_scanned. Hidden service directories and symlinks are excluded. A complete miss requires search_exhaustive=true, partial=false, and no metadata errors. This observes a live traversal without snapshot isolation.",
-            "Omitting scope retains legacy search semantics. Legacy text/all can scan all tags. Use explicit scope for new calls.",
+            "Only use this Action when physical coverage is specifically needed. Supply explicit scope. Legacy calls without scope can scan all tags.",
         ],
         "returns": [
             "results[].file_path, metadata, duration and warnings",
@@ -2286,7 +2335,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.album_diagnose": {
         "summary": "Compare library file metadata with the intended release and optionally inspect selected Navidrome album groups.",
         "preconditions": [
-            "Supply candidate_paths (optionally with at least two distinct index_song_ids), or candidate_source with a succeeded library.search or navidrome.search Operation ID.",
+            "For normal album diagnosis supply candidate_source from a selected indexed album or candidate_paths. Omitting both may scan the physical library; use that only for an intentional audit.",
             "Select or exclude returned member IDs explicitly. For library.search use result file paths; for navidrome.search use result song IDs. Unverified filename candidates are excluded.",
             "Use metadata_operation_id for canonical tracks from a matching succeeded metadata.fetch release, or supply canonical_tracks directly.",
         ],
@@ -2303,9 +2352,9 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "side_effects": ["Read-only. The index grouping is a separate observation from release identity; no repair is applied."],
     },
     "navidrome.search": {
-        "summary": "Search the Navidrome index for track identity and indexed audio quality.",
+        "summary": "Find music by keywords or list a selected album; returns related indexed candidates and audio quality.",
         "preconditions": [
-            "Use query for text, title/artist/album for normalized equality over search3 candidates, or album_id to read one indexed album through getAlbum. Filter by audio.suffix and bitrate bounds; bitrate sort uses song IDs for ties.",
+            "For ordinary search supply query (song, artist, album, or partial keywords). Select a relevant returned song ID; no second exact search is needed. Legacy title/artist/album fields apply strict equality and are not discovery. Use album_id for a selected album; audio filters and bitrate sorting remain available.",
             "Index work makes no file tag reads. Filtering and sorting cover observed rows under max_index_rows and a 15-second budget. partial=true indicates incomplete coverage. Use next_offset to page the observed set; each request observes a mutable index.",
             "Use library.read with index_song_id or a retained result member to verify one live file. An index miss leaves disk presence unknown.",
         ],
@@ -2316,7 +2365,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
             "For filtered results, indexed_match_count, partial, incomplete_reason, index_requests and next_offset describe the observed scope. GET the result with view=tracks for identity and audio fields only.",
         ],
         "example": {
-            "input": {"audio": {"suffix": "mp3", "max_bitrate_kbps": 192}, "sort": "bitrate_asc", "limit": 10},
+            "input": {"query": "Example Song Example Artist", "limit": 20},
             "request_id": "example-navidrome-search-001",
             "note": "Fictitious read-only example",
         },
@@ -2336,13 +2385,13 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     },
     "metadata.search": {
         "summary": "Find candidate canonical releases from configured metadata providers.",
-        "preconditions": ["Run local library preflight first when the request identifies a track."],
+        "preconditions": ["Check for duplicates when acquiring music, unless already checked. Skip unrelated library preflight for canonical metadata lookup alone."],
         "dependencies": ["Use the selected candidate provider and release ID with metadata.fetch."],
         "returns": ["provider-scoped release candidates and their provider identifiers"],
     },
     "metadata.fetch": {
         "summary": "Fetch one bound canonical release manifest and optional cover evidence.",
-        "preconditions": ["Select one release from a succeeded metadata.search operation."],
+        "preconditions": ["Use the selected provider and release ID from metadata.search or a known authoritative provider release ID. Do not repeat search just to fetch an already identified release."],
         "dependencies": ["Its manifest_sha256 and provider_track_id bind download.fetch and library.import.prepare."],
         "returns": ["manifest, manifest_sha256, tracks, provider identifiers, and optional cover"],
     },
@@ -2438,12 +2487,12 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.update_metadata": {
         "summary": "Apply explicit metadata field patches to confirmed library paths.",
         "preconditions": [
-            "Confirm the live file identity and use library.read date_tags for format-specific support.", RELEASE_DATE_DESCRIPTION,
+            "Use target with the selected search Operation ID and song member, or a verified file_path. The server pins the live file before approval. Use library.read date_tags only when date-format support is needed.", RELEASE_DATE_DESCRIPTION,
             "Use fields for explicit values or metadata_source with a succeeded metadata.fetch Operation ID, a unique provider_track_id and an explicit field list. Literals may supplement distinct fields.",
         ],
         "dependencies": ["The selected manifest and field values are bound at submission and rechecked before execution."],
         "example": {
-            "input": {"patches": [{"file_path": "Example Song.flac", "metadata_source": {
+            "input": {"patches": [{"target": {"operation_id": "op_example_search", "member": "example-song-id"}, "metadata_source": {
                 "operation_id": "op_example_metadata", "provider_track_id": "example-track", "fields": ["title", "album"],
             }}]},
             "request_id": "example-metadata-reference-001",
@@ -2453,12 +2502,12 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.update_cover": {
         "summary": "Write a selected image to confirmed library paths.",
         "preconditions": [
-            "Supply cover_base64 without a Data URI prefix, media_type and SHA-256, or a cover_source of type library_file or metadata_fetch.",
+            "Use target with the selected search Operation ID and song member, or a verified file_path. Supply cover_source (library_file or metadata_fetch), or explicit cover_base64, media_type and SHA-256.",
             "Use a distinct source file; when multiple embedded images exist, select by cover_sha256 from library.read cover.choices. Operation sources must retain the available validated JPEG/PNG.",
         ],
         "dependencies": ["The source SHA-256 is bound during submission and rechecked at execution. Missing, ambiguous, expired and changed sources fail explicitly."],
         "example": {
-            "input": {"items": [{"file_path": "Example Song.flac", "cover_source": {
+            "input": {"items": [{"target": {"operation_id": "op_example_search", "member": "example-song-id"}, "cover_source": {
                 "type": "library_file", "file_path": "Example Cover Source.flac",
             }}]},
             "request_id": "example-cover-reference-001",
@@ -2473,18 +2522,18 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
     "library.update_lyrics": {
         "summary": "Write exact lyric text to existing library files under the live mutation policy.",
         "preconditions": [
-            "Obtain file_path from library.search or library.read and bind the intended text to the confirmed track identity.",
+            "Use target with the selected search Operation ID and song member, or a verified file_path. The server resolves and pins the live file. Bind the intended text to the selected track; no separate locator or exact re-search is needed.",
             "Do not probe this mutation with placeholder lyrics; the server derives and verifies the submitted text hash.",
             "lyrics_source can select a distinct library_file or the canonical/translated text from a succeeded lyrics.fetch Operation. Provider translation and Agent translation are separate modes.",
             "For multiple embedded texts choose tag or expected_sha256 from library.read lyrics.choices. Text and LRC are copied verbatim; native binary SYLT is unsupported.",
             "The selected text hash is bound at submission. Missing, ambiguous, expired and changed sources fail explicitly.",
         ],
-        "dependencies": ["Use successful library evidence or an explicit user-provided source to select each target file."],
+        "dependencies": ["Supply the chosen search member directly or a known verified path. The server binds the target snapshot before mutation."],
         "returns": ["per-file write result, derived lyric hash, read-back verification, and warnings"],
         "example": {
             "input": {
                 "items": [{
-                    "file_path": "Example Artist/Example Album/Example Song.flac",
+                    "target": {"operation_id": "op_example_search", "member": "example-song-id"},
                     "lyrics_source": {"type": "lyrics_fetch", "operation_id": "op_example_lyrics", "variant": "canonical"},
                 }]
             },

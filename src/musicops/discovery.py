@@ -22,15 +22,15 @@ def service_guide(build: dict[str, Any], schema_digest: str) -> dict[str, Any]:
         "discovery": {
             "start": "/protocol?topic=start",
             "catalog": "/actions?view=catalog",
-            "compact": "/actions?names=navidrome.search,library.read,library.search&view=compact",
+            "compact": "/actions?names=navidrome.search,library.read&view=compact",
             "full": "/actions?names=library.read&view=full",
             "max_selected_actions": MAX_CONTRACTS,
             "rule": "Read only the actions required for the task. Use full for nested schemas, advanced cases and validation.",
         },
         "library_evidence": {
-            "navidrome.search": "Indexed candidates and audio properties without reading files.",
+            "navidrome.search": "Ordinary keyword search; returns indexed candidates and audio properties without reading files.",
             "library.read": "Live evidence for one file by path or resource identity.",
-            "library.search": "Bounded filename-assisted location (scope=locate) or deliberate physical tag search (scope=complete).",
+            "library.search": "Specialist physical-file audit only: scope=locate or scope=complete. Not a second ordinary search.",
         },
         "resource_semantics": {
             "rule": "A selected resource reference carries its digest and available semantic attributes. Text, indexed evidence and verified file evidence remain distinct.",
@@ -136,11 +136,13 @@ def discovery_view(row: dict[str, Any], view: str) -> dict[str, Any]:
         essential = definition.get("required", [])
         if essential:
             nested[name] = essential
+    preferred = {field: spec for field, spec in properties.items() if not spec.get("deprecated")}
     return {
         **common,
         "required": schema.get("required", []),
-        # Strip schema annotations inside fields, never the field named "title".
-        "input": {field: _outline(spec) for field, spec in properties.items()},
+        # Compact presents the preferred surface. Full retains all legacy selectors.
+        "input": {field: _outline(spec) for field, spec in preferred.items()},
+        **({"legacy_inputs": "Supported for existing callers; see full_contract."} if len(preferred) != len(properties) else {}),
         "example_input_fields": list(example_input),
         **({"definition_required_fields": nested} if nested else {}),
         **({"nested_schema": "Follow full_contract for referenced nested definitions."} if "$defs" in schema else {}),

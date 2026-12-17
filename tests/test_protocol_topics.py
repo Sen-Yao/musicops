@@ -27,7 +27,12 @@ def test_bootstrap_routes_and_authority(tmp_path):
 
         lookup, = get(start["lookup"])["actions"]
         assert lookup["name"] == "navidrome.search"
-        assert {"artist", "title"} <= lookup["input"].keys()
+        assert {"query", "limit", "audio", "album_id"} <= lookup["input"].keys()
+        assert not {"artist", "title", "album"} & lookup["input"].keys()
+        assert lookup["legacy_inputs"]
+        assert {item["name"] for item in get(start["lookup_and_read"])["actions"]} == {"navidrome.search", "library.read"}
+        assert start["quick_read"]["submit"] == execution["submit"]
+        assert start["quick_read"]["observe"] == execution["operations"]["wait"]
         topics = {}
         for key, link in start["topics"].items():
             assert client.get(link["get"]).status_code == 401
@@ -42,7 +47,10 @@ def test_bootstrap_routes_and_authority(tmp_path):
                 compact, = get(path)["actions"]
                 full, = get(compact["full_contract"])["actions"]
                 assert compact["name"] == full["name"] == action
-                assert compact["input"].keys() == full["input_schema"]["properties"].keys()
+                assert compact["input"].keys() == {
+                    key for key, spec in full["input_schema"]["properties"].items()
+                    if not spec.get("deprecated")
+                }
                 for field in ("contract_digest", "requires_approval", "availability", "confirmation_policy"):
                     assert compact[field] == full[field]
 
