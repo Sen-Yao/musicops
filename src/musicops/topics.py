@@ -37,7 +37,12 @@ TOPICS = {
     "sources": (
         "Find canonical lyrics or resolve masked words",
         ("lyrics.search", "lyrics.fetch", "lyrics.resolve_masks", "audio.transcribe"),
-        "Resolve directly only when visible text makes the word unambiguous. Bare asterisks "
+        "LRCLIB, NetEase Cloud Music and QQ Music are built-in technical lyrics sources. "
+        "Use lyrics.search by title, artist and album as available, then choose a returned "
+        "candidate and use lyrics.fetch with that candidate's provider and provider_id. "
+        "The succeeded lyrics.fetch "
+        "Operation ID can be cited as a lyrics resource. Provider availability does not establish "
+        "permission to reuse returned text. Resolve directly only when visible text makes the word unambiguous. Bare asterisks "
         "need more than context. If useful and authorized, use one bounded masked_lyrics_stt "
         "observation as a hint, never a rating transcript. Decide against timestamp, token "
         "and canonical bindings. Preserve credits and unresolved masks verbatim. Use the exact "

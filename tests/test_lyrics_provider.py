@@ -46,3 +46,45 @@ def test_netease_fetch_requests_full_current_lyrics_without_cached_versions():
             "headers": {"User-Agent": "musicops/2"},
         },
     )]
+
+
+def test_accurate_search_interleaves_provider_candidates(monkeypatch):
+    client = LyricsProviderClient()
+    monkeypatch.setattr(
+        client,
+        "_search_lrclib",
+        lambda **_kwargs: [
+            {"provider": "lrclib", "provider_id": "lr-1"},
+            {"provider": "lrclib", "provider_id": "lr-2"},
+        ],
+    )
+    monkeypatch.setattr(
+        client,
+        "_search_netease",
+        lambda **_kwargs: [
+            {"provider": "netease", "provider_id": "ne-1"},
+            {"provider": "netease", "provider_id": "ne-2"},
+        ],
+    )
+    monkeypatch.setattr(
+        client,
+        "_search_qq",
+        lambda **_kwargs: [
+            {"provider": "qq", "provider_id": "qq-1"},
+            {"provider": "qq", "provider_id": "qq-2"},
+        ],
+    )
+
+    result = client.search(title="licensed test work", quality="accurate", limit=5)
+
+    assert [
+        (candidate["provider"], candidate["provider_id"])
+        for candidate in result["candidates"]
+    ] == [
+        ("lrclib", "lr-1"),
+        ("netease", "ne-1"),
+        ("qq", "qq-1"),
+        ("lrclib", "lr-2"),
+        ("netease", "ne-2"),
+    ]
+    assert result["result_count"] == 5

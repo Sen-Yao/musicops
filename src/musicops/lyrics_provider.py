@@ -34,6 +34,7 @@ class LyricsProviderClient:
 
     def search(self, *, title: str, artist: str = "", album: str = "", limit: int = 10, quality: str = "balanced") -> dict[str, Any]:
         candidates: list[dict[str, Any]] = []
+        provider_candidates: list[list[dict[str, Any]]] = []
         warnings: list[dict[str, str]] = []
         providers = ["lrclib"]
         if quality in {"balanced", "accurate"}:
@@ -43,13 +44,24 @@ class LyricsProviderClient:
         for provider in providers:
             try:
                 if provider == "lrclib":
-                    candidates.extend(self._search_lrclib(title=title, artist=artist, album=album, limit=limit))
+                    rows = self._search_lrclib(title=title, artist=artist, album=album, limit=limit)
                 elif provider == "netease":
-                    candidates.extend(self._search_netease(title=title, artist=artist, limit=limit))
+                    rows = self._search_netease(title=title, artist=artist, limit=limit)
                 else:
-                    candidates.extend(self._search_qq(title=title, artist=artist, limit=limit))
+                    rows = self._search_qq(title=title, artist=artist, limit=limit)
+                provider_candidates.append(rows)
             except Exception as exc:
                 warnings.append({"code": "provider_search_failed", "detail": f"{provider}:{exc.__class__.__name__}"})
+
+        for index in range(limit):
+            for rows in provider_candidates:
+                if index < len(rows):
+                    candidates.append(rows[index])
+                    if len(candidates) == limit:
+                        break
+            if len(candidates) == limit:
+                break
+
         return {
             "ok": bool(candidates),
             "query": {"title": title, "artist": artist, "album": album},

@@ -104,6 +104,16 @@ The start topic provides a quick read-only submission/observation contract
 and a combined search/read compact link. The full execution topic remains
 authoritative for writes, approvals and recovery.
 
+### Lyrics source lookup
+
+LRCLIB, NetEase Cloud Music and QQ Music are the built-in technical sources for
+`lyrics.search` and `lyrics.fetch`. Search using the known title, artist and
+album, select a returned candidate, then fetch with its `provider` and
+`provider_id`. The succeeded `lyrics.fetch` Operation ID is the resource
+reference for a later lyrics update. Provider availability and returned
+content do not establish permission to reuse lyrics or translations. Follow
+the applicable content rights and the live write contract before any update.
+
 `library.read` with `include: ["audio"]` uses a confirmed MusicOps file path
 and returns `audio.evidence_source: "live_file"`, `bitrate_bps`,
 `sample_rate_hz`, `bit_depth`, and `bitrate_mode` when the file exists.
