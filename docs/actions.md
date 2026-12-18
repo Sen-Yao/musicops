@@ -304,3 +304,18 @@ Stable request retries return the original operation and snapshot, including
 after a source has been consumed or a file moved/deleted. Lyric requests may omit the payload hash; the server derives it and still
 verifies exact readback. Explicitly supplied incorrect hashes remain rejected.
 Translation prompt `gateway_v15` preserves unresolved masks without guessing.
+
+### Owner-private ChatGPT access (optional)
+
+An independent bearer may be enabled with `MUSICOPS_CHATGPT_TOKEN_SHA256`,
+the SHA-256 of a separately generated 32-byte lowercase-hex token. The raw
+token belongs only in the private connector's server-side secret store.
+Unset or rotate the digest to revoke it; the existing API token is unchanged.
+The credential represents the same trusted owner and can access all existing
+protected business endpoints, including discovery, the 26 Actions, Operation
+observation/cancellation and Approval read/execute. It does not add new admin
+endpoints, roles, tables, approval modes, or namespaces. The normal live
+mutation policy, explicit user intent, strict previews, resource binding and
+readback rules still apply. Never expose this credential to the browser/model
+or make the connector public. This does not grant permission to reuse third-party
+content. The connector should use live contracts and preserve idempotency.
