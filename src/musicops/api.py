@@ -31,6 +31,7 @@ from musicops.actions import (
     registry_digest,
 )
 from musicops.approval_renderer import render_approval_html
+from musicops import chatgpt_access
 from musicops.discovery import MAX_CONTRACTS, MAX_WAIT_SECONDS, PROTOCOL_VERSION, discovery_view, service_guide
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
@@ -121,21 +122,14 @@ class ApprovalExecuteRequest(ApiModel):
     approved_at: float
 
 
-def _check_token(expected_token: str, *, alternate_sha256: str = ""):
-    """Authenticate either of the owner's independently revocable API credentials."""
+def _check_token(expected_token: str):
     def dependency(authorization: str | None = Header(default=None)) -> None:
         prefix = "Bearer "
         if not authorization or not authorization.startswith(prefix):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_or_invalid_token")
         token = authorization[len(prefix) :]
-        if not token or len(token) > 512:
+        if not token or len(token) > 512 or not secrets.compare_digest(token.encode(), expected_token.encode()):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_or_invalid_token")
-        if secrets.compare_digest(token.encode(), expected_token.encode()):
-            return
-        if (alternate_sha256 and len(token) == 64 and all(c in "0123456789abcdef" for c in token)
-                and secrets.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest(), alternate_sha256)):
-            return
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_or_invalid_token")
 
     return dependency
 
@@ -193,16 +187,21 @@ def create_app(
     mutation_mode = (mutation_mode or os.environ.get("MUSICOPS_MUTATION_MODE") or "strict").strip().lower()
     if mutation_mode not in {"strict", "personal_auto"}:
         raise ValueError("mutation_mode must be strict or personal_auto")
-    digest = (chatgpt_token_sha256 if chatgpt_token_sha256 is not None
-              else os.environ.get("MUSICOPS_CHATGPT_TOKEN_SHA256", ""))
-    if digest and (len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest)):
-        raise ValueError("MUSICOPS_CHATGPT_TOKEN_SHA256 must be a SHA-256 hex digest")
-    digest = digest.lower()
-    if digest and secrets.compare_digest(hashlib.sha256(api_token.encode()).hexdigest(), digest):
-        raise ValueError("ChatGPT credential must be distinct from the existing API token")
-    authenticate = _check_token(api_token, alternate_sha256=digest)
-    # Same owner, same Action / Operation / Approval contract. Only credential
-    # provisioning differs; no duplicate policy or second resource namespace.
+    chatgpt_digest = chatgpt_access.configure_digest(
+        chatgpt_token_sha256 if chatgpt_token_sha256 is not None
+        else os.environ.get("MUSICOPS_CHATGPT_TOKEN_SHA256")
+    )
+    if chatgpt_digest and secrets.compare_digest(hashlib.sha256(api_token.encode()).hexdigest(), chatgpt_digest):
+        raise ValueError("ChatGPT credential must be distinct from the full-access API token")
+
+    def operation_access(authorization: str | None = Header(default=None)) -> Literal["full", "chatgpt"]:
+        if authorization and authorization.startswith("Bearer "):
+            token = authorization[7:]
+            if chatgpt_access.credential_matches(token, chatgpt_digest):
+                return "chatgpt"
+        _check_token(api_token)(authorization)
+        return "full"
+
     data_path = Path(data_dir)
     data_path.mkdir(parents=True, exist_ok=True)
     temporary_dir = data_path / "temporary"
@@ -623,7 +622,7 @@ def create_app(
             "image_id": os.environ.get("MUSICOPS_IMAGE_ID", "unknown"),
         }
 
-    @app.get("/protocol", dependencies=[Depends(authenticate)])
+    @app.get("/protocol", dependencies=[Depends(_check_token(api_token))])
     def protocol(topic: str | None = None) -> dict[str, Any]:
         guide = service_guide(build_info(), action_schema_digest)
         if topic is None:
@@ -632,7 +631,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="unknown_protocol_topic")
         return topic_view(guide, topic)
 
-    @app.get("/actions", dependencies=[Depends(authenticate)])
+    @app.get("/actions", dependencies=[Depends(_check_token(api_token))])
     def actions(
         name: str | None = None,
         full: bool = False,
@@ -668,11 +667,25 @@ def create_app(
             "ok": True, "schema_digest": action_schema_digest, "actions": rows, "build": build_info(),
         }
 
-    @app.post("/operations", dependencies=[Depends(authenticate)])
-    def create_operation(request: OperationCreateRequest) -> JSONResponse:
+    @app.post("/operations")
+    def create_operation(
+        request: OperationCreateRequest,
+        principal: Literal["full", "chatgpt"] = Depends(operation_access),
+    ) -> JSONResponse:
+        if principal == "chatgpt":
+            chatgpt_access.allow_submission(request.action, request.input, chatgpt_digest, store)
+            request = request.model_copy(update={
+                "request_id": chatgpt_access.scoped_request_id(request.request_id, chatgpt_digest),
+            })
+
+        def submitted_payload(operation: OperationRecord) -> dict[str, Any]:
+            return chatgpt_access.project_operation(operation) if principal == "chatgpt" else operation_payload(operation)
+
         action = registry.get(request.action)
         if action is None:
             return JSONResponse(status_code=404, content={"ok": False, "detail": "action_not_found"})
+        if principal == "chatgpt" and (action.risk != "read_only" or action.requires_approval or action.preview is not None):
+            raise HTTPException(403, "chatgpt_action_forbidden")
         try:
             validated = action.input_model.model_validate(request.input)
         except ValidationError as exc:
@@ -698,7 +711,7 @@ def create_app(
                     raise RequestConflict("request_id_reused_with_different_intent")
                 return JSONResponse(
                     status_code=200,
-                    content={"ok": True, "reused": True, "operation": operation_payload(existing)},
+                    content={"ok": True, "reused": True, "operation": submitted_payload(existing)},
                 )
             if action.requires_approval and mutation_mode == "strict":
                 assert action.preview is not None
@@ -742,10 +755,10 @@ def create_app(
             return JSONResponse(status_code=422, content={"ok": False, "detail": exc.code, "error": exc.to_dict()})
         return JSONResponse(
             status_code=200 if reused else 202,
-            content={"ok": True, "reused": reused, "operation": operation_payload(operation)},
+            content={"ok": True, "reused": reused, "operation": submitted_payload(operation)},
         )
 
-    @app.get("/operations", dependencies=[Depends(authenticate)])
+    @app.get("/operations", dependencies=[Depends(_check_token(api_token))])
     def list_operations(
         action: str = "",
         operation_status: str = Query(default="", alias="status"),
@@ -810,27 +823,41 @@ def create_app(
                 result["results"] = [{key: row[key] for key in fields if key in row} for row in result["results"]]
         return payload
 
-    @app.get("/operations/{operation_id}", dependencies=[Depends(authenticate)])
+    @app.get("/operations/{operation_id}")
     async def get_operation(
         request: Request,
         operation_id: str,
         full: bool = False,
         wait_seconds: float = Query(default=0, ge=0, le=MAX_WAIT_SECONDS),
         view: Literal["evidence", "status", "tracks"] | None = None,
+        principal: Literal["full", "chatgpt"] = Depends(operation_access),
     ) -> dict[str, Any]:
+        if principal == "chatgpt":
+            if full:
+                raise HTTPException(403, "chatgpt_full_evidence_forbidden")
+            initial = await run_in_threadpool(store.get_operation, operation_id)
+            if not chatgpt_access.owns(initial, chatgpt_digest):
+                raise HTTPException(404, "operation_not_found")
         if full and view is not None:
             raise HTTPException(status_code=422, detail="conflicting_operation_views")
         operation = (
             await observe_until_terminal(request, operation_id, wait_seconds)
             if wait_seconds else await run_in_threadpool(observe_operation, operation_id)
         )
-        payload = await run_in_threadpool(observed_payload, operation, full, view)
+        if principal == "chatgpt":
+            if not chatgpt_access.owns(operation, chatgpt_digest):
+                raise HTTPException(404, "operation_not_found")
+            payload = chatgpt_access.project_operation(operation)
+            if view == "status":
+                payload.pop("result", None)
+        else:
+            payload = await run_in_threadpool(observed_payload, operation, full, view)
         response = {"ok": True, "operation": payload}
         if wait_seconds:
             response["wait"] = {"timed_out": operation.status not in TERMINAL_OPERATION_STATUSES}
         return response
 
-    @app.post("/operations/{operation_id}/cancel", dependencies=[Depends(authenticate)])
+    @app.post("/operations/{operation_id}/cancel", dependencies=[Depends(_check_token(api_token))])
     async def cancel_operation(operation_id: str) -> JSONResponse:
         try:
             operation = await run_in_threadpool(store.cancel, operation_id)
@@ -848,7 +875,7 @@ def create_app(
             },
         )
 
-    @app.get("/approvals/{approval_id}", dependencies=[Depends(authenticate)])
+    @app.get("/approvals/{approval_id}", dependencies=[Depends(_check_token(api_token))])
     def get_approval(approval_id: str, full: bool = False) -> dict[str, Any]:
         approval = store.get_approval(approval_id)
         if approval is None:
@@ -903,7 +930,7 @@ def create_app(
             return HTMLResponse("Review unavailable", status_code=500, headers=headers)
         return HTMLResponse(page, headers=headers)
 
-    @app.post("/approvals/{approval_id}/execute", dependencies=[Depends(authenticate)])
+    @app.post("/approvals/{approval_id}/execute", dependencies=[Depends(_check_token(api_token))])
     def execute_approval(approval_id: str, request: ApprovalExecuteRequest) -> JSONResponse:
         approval = store.get_approval(approval_id)
         if approval is None:
