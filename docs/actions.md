@@ -304,3 +304,26 @@ Stable request retries return the original operation and snapshot, including
 after a source has been consumed or a file moved/deleted. Lyric requests may omit the payload hash; the server derives it and still
 verifies exact readback. Explicitly supplied incorrect hashes remain rejected.
 Translation prompt `gateway_v15` preserves unresolved masks without guessing.
+
+### Owner-private ChatGPT read-only access (optional)
+
+The existing API bearer and all existing action/approval contracts are unchanged.
+Set `MUSICOPS_CHATGPT_TOKEN_SHA256` to the SHA-256 of a separately generated
+32-byte lowercase-hex token to enable the optional scoped credential. Store
+the raw token only in the private plugin's server-side secret store; do not
+reuse the full-access API token. Omit the digest to disable access; changing
+the digest revokes the previous bearer and its Operation namespace.
+
+The scoped credential can submit bounded `navidrome.search` (nonblank
+`query`, `limit` 1–20), and `library.read` with a candidate source from a
+successful search submitted by the same credential. Only metadata, audio,
+lyrics summary, and cover summary are allowed. It may observe its own
+Operations by ID; it cannot enumerate operations, request full payloads,
+read arbitrary paths, cancel, request approvals, execute mutations, contact
+media providers or change any files. Results are projected to basic track
+identity, quality and summary evidence; paths, raw lyrics, cover data and
+arbitrary error details are not returned through this credential. Existing
+privileged review links retain their pre-existing capability-URL behavior;
+this credential cannot create or retrieve them.
+
+The plugin must remain owner-only. This is not a general IAM or OAuth service.
