@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -150,10 +151,19 @@ def test_library_summary_omits_cover_data_and_lyrics_text(tmp_path, monkeypatch)
 
 def test_operation_default_output_summarizes_large_service_payload(tmp_path):
     lyrics = "[00:01.00]" + "x" * 2000
+    translated = "[00:01.00]translated line " * 100
 
     class Provider:
         def fetch(self, **kwargs):
-            return {"ok": True, "canonical_lrc": lyrics, "canonical_lrc_sha256": "a" * 64, **kwargs}
+            return {
+                "ok": True,
+                "canonical_lrc": lyrics,
+                "canonical_lrc_sha256": hashlib.sha256(lyrics.encode()).hexdigest(),
+                "translated_lrc": translated,
+                "translated_lrc_sha256": hashlib.sha256(translated.encode()).hexdigest(),
+                "cover_data": "b" * 2000,
+                **kwargs,
+            }
 
         def search(self, **kwargs):
             return {"ok": True, "candidates": [], **kwargs}
@@ -165,8 +175,94 @@ def test_operation_default_output_summarizes_large_service_payload(tmp_path):
         wait_for_operation(client, operation_id)
         summary = client.get(f"/operations/{operation_id}", headers={"Authorization": f"Bearer {TOKEN}"}).json()["operation"]
         full = client.get(f"/operations/{operation_id}?full=true", headers={"Authorization": f"Bearer {TOKEN}"}).json()["operation"]
-        assert summary["result"]["canonical_lrc"]["omitted"] is True
+        assert summary["result"]["canonical_lrc"] == lyrics
+        assert summary["result"]["translated_lrc"] == translated
+        assert summary["result"]["canonical_lrc_sha256"] == hashlib.sha256(lyrics.encode()).hexdigest()
+        assert summary["result"]["translated_lrc_sha256"] == hashlib.sha256(translated.encode()).hexdigest()
+        assert summary["result"]["cover_data"]["omitted"] is True
         assert full["result"]["canonical_lrc"] == lyrics
+        assert full["result"]["translated_lrc"] == translated
+
+
+def test_library_read_returns_requested_lyrics_but_summarizes_cover_data(tmp_path, monkeypatch):
+    root = tmp_path / "music"
+    root.mkdir()
+    (root / "One.flac").write_bytes(b"fixture")
+    lyrics = "[00:01.00]" + "long lyric " * 200
+    data_uri = "data:image/png;base64," + "a" * 2000
+    inspector = LibraryInspector(root)
+
+    def evidence(file_path, *, include=None, **_kwargs):
+        requested = set(include or [])
+        payload = {
+            "ok": True,
+            "file_path": file_path,
+            "exists": True,
+            "lyrics": {
+                "present": True,
+                "length": len(lyrics),
+                "line_count": len(lyrics.splitlines()),
+                "sha256": hashlib.sha256(lyrics.encode()).hexdigest(),
+            },
+            "cover": {"present": True, "sha256": "c" * 64},
+        }
+        if "lyrics_text" in requested:
+            payload["lyrics"]["text"] = lyrics
+        if "cover_data" in requested:
+            payload["cover"]["data_uri"] = data_uri
+        return payload
+
+    monkeypatch.setattr(inspector, "evidence_for_file", evidence)
+    app = create_app(tmp_path / "data", TOKEN, library_inspector=inspector)
+    with TestClient(app) as client:
+        response = submit(
+            client,
+            "library.read",
+            {"file_path": "One.flac", "include": ["lyrics_text", "cover_data"]},
+            "library-read-full-lyrics-001",
+        )
+        operation_id = response.json()["operation"]["operation_id"]
+        wait_for_operation(client, operation_id)
+        summary = client.get(f"/operations/{operation_id}", headers={"Authorization": f"Bearer {TOKEN}"})
+        full = client.get(f"/operations/{operation_id}?full=true", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    result = summary.json()["operation"]["result"]
+    assert result["lyrics"]["text"] == lyrics
+    assert result["lyrics"]["sha256"] == hashlib.sha256(lyrics.encode()).hexdigest()
+    assert result["cover"]["data_uri"]["omitted"] is True
+    assert full.json()["operation"]["result"]["lyrics"]["text"] == lyrics
+
+
+def test_ordinary_operation_large_lyrics_fields_remain_summarized(tmp_path):
+    large_text = "x" * 2000
+
+    class Provider:
+        def configured(self):
+            return True
+
+        def fetch(self, **kwargs):
+            manifest = {"provider": "musicbrainz", "provider_release_id": kwargs["provider_release_id"], "tracks": []}
+            return {"ok": True, "manifest": manifest, "manifest_sha256": "b" * 64, "lyrics_text": large_text}
+
+        def search(self, **kwargs):
+            return {"ok": True, "candidates": [], **kwargs}
+
+    app = create_app(tmp_path, TOKEN, metadata_provider=Provider())
+    with TestClient(app) as client:
+        response = submit(
+            client,
+            "metadata.fetch",
+            {"provider": "musicbrainz", "provider_release_id": "release-1"},
+            "ordinary-large-lyrics-field-001",
+        )
+        operation_id = response.json()["operation"]["operation_id"]
+        wait_for_operation(client, operation_id)
+        summary = client.get(f"/operations/{operation_id}", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    projected = summary.json()["operation"]["result"]["lyrics_text"]
+    assert projected["omitted"] is True
+    assert projected["length"] == len(large_text)
+    assert projected["sha256"] == hashlib.sha256(large_text.encode()).hexdigest()
 
 
 def test_metadata_cover_bytes_require_full_operation_projection(tmp_path):

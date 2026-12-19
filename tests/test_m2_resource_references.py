@@ -195,6 +195,73 @@ def test_operation_sources_and_subset(tmp_path, monkeypatch, files):
             assert member not in json.dumps(result["candidate_collection"]["verified_members"])
 
 
+@pytest.mark.parametrize("suffix", ["mp3", "flac"])
+def test_default_lyrics_projection_resource_write_and_readback_with_real_audio(tmp_path, suffix):
+    music = tmp_path / "music"
+    music.mkdir()
+    target = music / f"Temporary.{suffix}"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+         "sine=frequency=440:duration=0.2", str(target)], check=True,
+    )
+    if suffix == "flac":
+        audio = FLAC(target)
+        audio.update({"title": "Temporary", "artist": ["Fixture Artist"], "album": "Fixture Album"})
+        audio.save()
+    else:
+        from mutagen.id3 import ID3, TIT2, TPE1, TALB
+
+        tags = ID3(target)
+        tags.add(TIT2(encoding=3, text="Temporary"))
+        tags.add(TPE1(encoding=3, text="Fixture Artist"))
+        tags.add(TALB(encoding=3, text="Fixture Album"))
+        tags.save(target)
+
+    canonical = "\n".join("[00:01.00]Original fixture lyric" for _ in range(40))
+    translated = "\n".join("[00:01.00]Translated fixture lyric" for _ in range(40))
+
+    class Provider:
+        def fetch(self, **kwargs):
+            return {
+                "ok": True,
+                "canonical_lrc": canonical,
+                "canonical_lrc_sha256": digest(canonical.encode()),
+                "translated_lrc": translated,
+                "translated_lrc_sha256": digest(translated.encode()),
+                **kwargs,
+            }
+
+    app = create_app(tmp_path / "data", TOKEN, library_inspector=LibraryInspector(music),
+                     lyrics_provider=Provider(), mutation_mode="strict")
+    with TestClient(app) as client:
+        fetched = submit(client, "lyrics.fetch", {"provider": "lrclib", "provider_id": "licensed-fixture"},
+                         f"real-audio-lyrics-fetch-{suffix}")
+        fetch_operation = wait_for_operation(client, fetched.json()["operation"]["operation_id"])
+        fetch_id = fetch_operation["operation_id"]
+        default_view = client.get(f"/operations/{fetch_id}", headers=HEADERS).json()["operation"]["result"]
+        assert default_view["canonical_lrc"] == canonical
+        assert default_view["translated_lrc"] == translated
+        assert default_view["canonical_lrc_sha256"] == digest(canonical.encode())
+        assert default_view["translated_lrc_sha256"] == digest(translated.encode())
+
+        request = submit(client, "library.update_lyrics", {"items": [{
+            "file_path": target.name,
+            "lyrics_source": {"type": "lyrics_fetch", "operation_id": fetch_id, "variant": "translated"},
+        }]}, f"real-audio-lyrics-update-{suffix}")
+        approval = request.json()["approval"]
+        assert translated in client.get(approval["review_path"], headers=HEADERS).text
+        updated = approve(client, approval["approval_id"], f"real-audio-lyrics-approve-{suffix}")
+        assert updated["status"] == "succeeded", updated
+        assert updated["result"]["results"][0]["resource_source"]["sha256"] == digest(translated.encode())
+
+        read = completed(client, "library.read", {
+            "file_path": target.name, "include": ["lyrics_text"],
+        }, f"real-audio-lyrics-read-{suffix}")
+        projected = client.get(f"/operations/{read['operation_id']}", headers=HEADERS).json()["operation"]["result"]
+        assert projected["lyrics"]["text"] == translated
+        assert any(choice["sha256"] == digest(translated.encode()) for choice in projected["lyrics"]["choices"])
+
+
 @pytest.mark.parametrize(("state", "expected", "retryable"), [
     ("missing", "resource_operation_not_found", False),
     ("queued", "resource_operation_not_succeeded", True),
@@ -229,3 +296,27 @@ def test_operation_source_lifecycle(tmp_path, files, state, expected, retryable)
         assert response.status_code == 422, response.text
         assert response.json()["error"]["code"] == expected
         assert response.json()["error"]["retryable"] is retryable
+
+
+@pytest.mark.parametrize(("text", "declared_digest", "expected"), [
+    ("x" * 500_001, None, "resource_lyrics_too_large"),
+    ("Fixture lyrics", "0" * 64, "resource_digest_mismatch"),
+])
+def test_lyrics_fetch_references_keep_size_and_digest_guards(tmp_path, files, text, declared_digest, expected):
+    music, _, target = files
+    app = create_app(tmp_path / "data", TOKEN, library_inspector=LibraryInspector(music), start_worker=False)
+    store = app.state.store
+    operation, _ = store.create_operation(action="lyrics.fetch", input={}, request_id="seed-guarded-lyrics")
+    claimed = store.claim_next_operation("fixture-worker", lease_seconds=10)
+    assert claimed is not None and claimed.id == operation.id
+    result = {"canonical_lrc": text, "canonical_lrc_sha256": declared_digest or digest(text.encode())}
+    store.finish(operation.id, worker_id="fixture-worker", status="succeeded", result=result)
+
+    with TestClient(app) as client:
+        response = submit(client, "library.update_lyrics", {"items": [{
+            "file_path": target.name,
+            "lyrics_source": {"type": "lyrics_fetch", "operation_id": operation.id, "variant": "canonical"},
+        }]}, "rejected-guarded-lyrics")
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == expected

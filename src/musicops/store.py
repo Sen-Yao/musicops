@@ -42,9 +42,14 @@ def _id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
 
-def _summarize_value(value: Any) -> Any:
+def _summarize_value(
+    value: Any,
+    *,
+    preserve_paths: frozenset[tuple[str, ...]] = frozenset(),
+    path: tuple[str, ...] = (),
+) -> Any:
     if isinstance(value, str):
-        if len(value) <= 500:
+        if len(value) <= 500 or path in preserve_paths:
             return value
         encoded = value.encode("utf-8")
         return {
@@ -60,13 +65,19 @@ def _summarize_value(value: Any) -> Any:
                     "length": len(item) if isinstance(item, str) else None,
                     "sha256": hashlib.sha256(str(item).encode("utf-8")).hexdigest(),
                 }
-                if key in LARGE_VALUE_KEYS and isinstance(item, str) and item not in (None, "")
-                else _summarize_value(item)
+                if key in LARGE_VALUE_KEYS
+                and (*path, key) not in preserve_paths
+                and isinstance(item, str)
+                and item not in (None, "")
+                else _summarize_value(item, preserve_paths=preserve_paths, path=(*path, key))
             )
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [_summarize_value(item) for item in value]
+        return [
+            _summarize_value(item, preserve_paths=preserve_paths, path=(*path, str(index)))
+            for index, item in enumerate(value)
+        ]
     return value
 
 
@@ -92,6 +103,15 @@ class OperationRecord:
     mutation_plan: dict[str, Any] | None = None
 
     def to_dict(self, *, full: bool = False) -> dict[str, Any]:
+        preserve_lyrics_paths: frozenset[tuple[str, ...]] = frozenset()
+        if not full and self.action == "lyrics.fetch":
+            preserve_lyrics_paths = frozenset({("canonical_lrc",), ("translated_lrc",)})
+        elif (
+            not full
+            and self.action == "library.read"
+            and "lyrics_text" in self.input.get("include", [])
+        ):
+            preserve_lyrics_paths = frozenset({("lyrics", "text")})
         payload = {
             "operation_id": self.id,
             "action": self.action,
@@ -106,7 +126,11 @@ class OperationRecord:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "input": self.input if full else _summarize_value(self.input),
-            "result": self.result if full else _summarize_value(self.result),
+            "result": (
+                self.result
+                if full
+                else _summarize_value(self.result, preserve_paths=preserve_lyrics_paths)
+            ),
             "error": self.error,
         }
         if full:
