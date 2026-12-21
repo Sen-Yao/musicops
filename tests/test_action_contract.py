@@ -13,7 +13,7 @@ from musicops.api import create_app
 EXPECTED_ACTIONS = {
     "library.search", "library.read", "library.album_diagnose", "library.album_metadata_audit",
     "library.add", "library.update_metadata", "library.update_lyrics", "library.update_cover", "library.move", "library.delete",
-    "download.search", "download.inspect", "download.fetch", "lyrics.search", "lyrics.fetch", "lyrics.resolve_masks", "audio.transcribe",
+    "download.search", "download.inspect", "download.fetch", "lyrics.search", "lyrics.fetch", "lyrics.translate", "lyrics.resolve_masks", "audio.transcribe",
     "metadata.search", "metadata.fetch", "library.import.prepare", "library.import",
     "navidrome.search", "navidrome.verify", "navidrome.refresh", "temporary.inspect", "temporary.delete",
 }
@@ -88,7 +88,7 @@ def test_action_catalog_is_authenticated_complete_and_manager_free(tmp_path):
         by_name = {row["name"]: row for row in full_payload["actions"]}
         assert by_name["library.search"]["input_schema"]["properties"]["match_mode"]["enum"] == ["all", "any"]
         assert by_name["library.search"]["guidance"]["summary"]
-        assert "lyrics.translate" not in by_name
+        assert by_name["lyrics.translate"]["confirmation_policy"] == "explicit_intent_sufficient"
 
         transcription = by_name["audio.transcribe"]
         assert transcription["requires_approval"] is False
@@ -228,10 +228,10 @@ def test_metadata_fetch_accepts_explicit_cross_provider_supplement(tmp_path):
     }]
 
 
-def test_server_translation_action_is_removed(tmp_path):
+def test_server_translation_unconfigured(tmp_path):
     app = create_app(tmp_path, TOKEN)
     with TestClient(app) as client:
-        assert client.get("/actions?name=lyrics.translate", headers=HEADERS).status_code == 404
+        assert client.get("/actions?name=lyrics.translate", headers=HEADERS).json()["actions"][0]["availability"] == "unavailable"
 
 
 def test_service_actions_share_the_operation_envelope(tmp_path):
@@ -410,7 +410,7 @@ def test_mask_resolution_action_is_atomic_and_returns_source_bound_output(tmp_pa
         assert resolution["result"]["resolved_canonical_lrc"] == "[00:42.000]say heard now"
         assert resolution["result"]["canonical_source_operation_id"] == fetch.id
         assert resolution["result"]["input_canonical_lrc_sha256"] == canonical_sha256
-        assert client.get("/actions?name=lyrics.translate", headers=HEADERS).status_code == 404
+        assert client.get("/actions?name=lyrics.translate", headers=HEADERS).json()["actions"][0]["availability"] == "unavailable"
 
 
 def test_mask_resolution_requires_lyric_stt_purpose_and_accepts_agent_inference(tmp_path):

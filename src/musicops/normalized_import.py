@@ -442,10 +442,16 @@ def prepare_staged_import(context: ActionContext, operation: OperationRecord, mo
             raise ActionFailure("download_manifest_binding_mismatch", detail={"field": field})
 
     if model.lyrics_source is not None:
-        lyrics, lyrics_source = lyrics_resource(context, model.lyrics_source)
+        translated = model.lyrics_source.type == "lyrics_translation"
+        if translated:
+            from musicops.translation_resource import translated_resource
+
+            lyrics, lyrics_source = translated_resource(context, model.lyrics_source.operation_id, track=track)
+        else:
+            lyrics, lyrics_source = lyrics_resource(context, model.lyrics_source)
         lyrics_audit = {
-            "status": "original",
-            "reason": "Copy selected embedded lyrics",
+            "status": "translated" if translated else "original",
+            "reason": "Bound external translation" if translated else "Copy selected embedded lyrics",
             "final_sha256": lyrics_source["sha256"],
             "line_count": len(lyrics.splitlines()),
             "source": lyrics_source,

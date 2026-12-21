@@ -19,6 +19,7 @@ from musicops.identity import (
 )
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
+from musicops.lyrics_translation import LyricsTranslator, TranslationError
 from musicops.masked_lyrics import MASK_PATTERN, resolve_masked_lyrics
 from musicops.metadata_dates import RELEASE_DATE_DESCRIPTION, valid_release_date
 from musicops.store import MusicOpsStore, OperationRecord
@@ -77,6 +78,7 @@ class ActionContext:
     lyrics_provider: LyricsProviderClient
     metadata_provider: Any
     remote_stt_runner: Any
+    lyrics_translator: LyricsTranslator = field(default_factory=LyricsTranslator)
 
     def progress(self, operation_id: str, stage: str, **details: Any) -> dict[str, Any]:
         payload = {"stage": stage, **details}
@@ -489,8 +491,30 @@ class LyricsSearchInput(ActionInput):
 
 
 class LyricsFetchInput(ActionInput):
-    provider: Literal["lrclib", "netease", "qq"]
-    provider_id: str = Field(min_length=1, max_length=200)
+    model_config = ConfigDict(json_schema_extra={"anyOf": [
+        {"required": ["search_operation_id", "candidate_ref"]},
+        {"required": ["provider", "provider_id"]},
+    ]})
+    search_operation_id: str | None = Field(default=None, min_length=1, max_length=200)
+    candidate_ref: str | None = Field(default=None, min_length=1, max_length=200)
+    provider: Literal["lrclib", "netease", "qq"] | None = Field(default=None, json_schema_extra={"deprecated": True})
+    provider_id: str | None = Field(default=None, min_length=1, max_length=200, json_schema_extra={"deprecated": True})
+
+    @model_validator(mode="after")
+    def check_selection(self) -> "LyricsFetchInput":
+        if self.search_operation_id is not None or self.candidate_ref is not None:
+            if not self.search_operation_id or not self.candidate_ref or self.provider is not None or self.provider_id is not None:
+                raise ValueError("lyrics_candidate_selection_invalid")
+        elif not self.provider or not self.provider_id:
+            raise ValueError("lyrics_candidate_selection_required")
+        return self
+
+
+class LyricsTranslateInput(ActionInput):
+    source_operation_id: str = Field(min_length=1, max_length=200, description="Succeeded lyrics.fetch or library.read with lyrics_text and metadata, or lyrics.resolve_masks Operation.")
+    source_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$", description="Optional additional canonical digest check.")
+    model: str | None = Field(default=None, min_length=1, max_length=200, description="Choose an enabled model from protocol topic=translation; omit for the default.")
+
 
 
 class MusicIdentity(ActionInput):
@@ -623,6 +647,11 @@ class OperationLyricsSource(ActionInput):
     variant: Literal["canonical", "translated"]
 
 
+class TranslationLyricsSource(ActionInput):
+    type: Literal["lyrics_translation"]
+    operation_id: str = Field(min_length=1, max_length=200)
+
+
 class LyricsUpdateItem(LibraryMutationTarget):
     lyrics: str = Field(default="", max_length=500000)
     lyrics_sha256: str = Field(default="", pattern=r"^$|^[0-9a-fA-F]{64}$")
@@ -630,7 +659,7 @@ class LyricsUpdateItem(LibraryMutationTarget):
     source_sha256: str = Field(default="", pattern=r"^$|^[0-9a-fA-F]{64}$", description="Only for translated status: canonical source lyric SHA-256. Omit for original.")
     translated_lines: list[str] = Field(default_factory=list, max_length=5000, description="Only for translated status; match the bound source lines.")
     evidence_operation_ids: list[str] = Field(default_factory=list, max_length=20)
-    lyrics_source: FileLyricsSource | OperationLyricsSource | None = Field(default=None, discriminator="type")
+    lyrics_source: FileLyricsSource | OperationLyricsSource | TranslationLyricsSource | None = Field(default=None, discriminator="type")
 
     @model_validator(mode="after")
     def validate_payload(self) -> "LyricsUpdateItem":
@@ -765,7 +794,7 @@ class StagedImportPrepareInput(ActionInput):
     provider_track_id: str = Field(default="", max_length=200)
     download_ref: str | None = Field(default=None, min_length=1, max_length=200, description="Succeeded download.fetch Operation whose verified temporary file and bindings are reused.")
     lyrics: StagedLyricsInput | None = None
-    lyrics_source: FileLyricsSource | None = Field(default=None, description="Copy exact embedded text from the explicitly selected library file, in place of lyrics.")
+    lyrics_source: FileLyricsSource | TranslationLyricsSource | None = Field(default=None, discriminator="type", description="Copy selected embedded text or the bilingual result of a succeeded lyrics.translate Operation, in place of lyrics.")
     cover_source: FileCoverSource | OperationCoverSource | None = Field(
         default=None, discriminator="type", description="Use the specified cover instead of the optional manifest cover."
     )
@@ -811,6 +840,10 @@ def _vmomo_available(context: ActionContext) -> tuple[str, str]:
 
 def _navidrome_available(context: ActionContext) -> tuple[str, str]:
     return ("available", "") if context.navidrome_client.configured() else ("unavailable", "navidrome_not_configured")
+
+
+def _translation_available(context: ActionContext) -> tuple[str, str]:
+    return ("available", "") if context.lyrics_translator.config.configured() else ("unavailable", "translation_not_configured")
 
 
 def _metadata_available(context: ActionContext) -> tuple[str, str]:
@@ -1699,11 +1732,55 @@ def _lyrics_search(context: ActionContext, _operation: OperationRecord, model: L
     payload = context.lyrics_provider.search(**model.model_dump())
     if payload.get("ok") is False and not payload.get("warnings"):
         raise ActionFailure("lyrics_search_failed", detail=payload, retryable=True)
+    # Stable members are bound to this exact search snapshot. Provider details
+    # remain truthful provenance and legacy selectors, not required routing inputs.
+    aliases = {"lrclib": "A", "netease": "B", "qq": "C"}
+    payload = {**payload, "candidates": [
+        {**candidate, "source_alias": aliases.get(candidate.get("provider"), "unknown"),
+         "candidate_ref": f"{_operation.id}:{index}"}
+        for index, candidate in enumerate(payload.get("candidates") or [])
+    ]}
     return ActionResult(payload)
 
 
 def _lyrics_fetch(context: ActionContext, _operation: OperationRecord, model: LyricsFetchInput) -> ActionResult:
-    return ActionResult(_require_ok(context.lyrics_provider.fetch(**model.model_dump()), "lyrics_fetch_failed", retryable=True))
+    from musicops.resource_refs import succeeded_source
+
+    if model.candidate_ref is None:
+        return ActionResult(_require_ok(context.lyrics_provider.fetch(provider=model.provider, provider_id=model.provider_id), "lyrics_fetch_failed", retryable=True))
+    search = succeeded_source(context, model.search_operation_id, {"lyrics.search"})
+    matches = [row for row in search.result.get("candidates", []) if row.get("candidate_ref") == model.candidate_ref]
+    if len(matches) != 1:
+        raise ActionFailure("lyrics_candidate_ref_invalid")
+    selected = matches[0]
+    if selected.get("provider") not in {"lrclib", "netease", "qq"} or not selected.get("provider_id"):
+        raise ActionFailure("lyrics_candidate_ref_invalid")
+    payload = _require_ok(context.lyrics_provider.fetch(provider=selected["provider"], provider_id=selected["provider_id"]), "lyrics_fetch_failed", retryable=True)
+    identity = payload.get("identity") or {}
+    if payload.get("provider", selected["provider"]) != selected["provider"] or str(payload.get("provider_id", selected["provider_id"])) != str(selected["provider_id"]):
+        raise ActionFailure("lyrics_candidate_binding_conflict")
+    if not _identity_compatible(selected, identity):
+        raise ActionFailure("lyrics_candidate_identity_conflict")
+    return ActionResult({**payload, "search_operation_id": search.id, "candidate_ref": model.candidate_ref,
+                         "source_alias": selected.get("source_alias"),
+                         "identity": {key: identity.get(key) or selected.get(key) or "" for key in ("title", "artist", "album")}})
+
+
+def _lyrics_translate(context: ActionContext, operation: OperationRecord, model: LyricsTranslateInput) -> ActionResult:
+    from musicops.translation_resource import canonical_translation_source
+
+    canonical, digest, identity, provenance = canonical_translation_source(context, model.source_operation_id)
+    if model.source_sha256 and digest != model.source_sha256.lower():
+        raise ActionFailure("canonical_sha256_mismatch")
+    context.raise_if_cancel_requested(operation.id)
+    try:
+        result = context.lyrics_translator.translate(canonical_lrc=canonical, canonical_sha256=digest,
+                                                     identity=identity, provenance=provenance, model=model.model)
+    except (TranslationError, ValueError) as exc:
+        raise ActionFailure(str(exc), retryable=False) from exc
+    context.raise_if_cancel_requested(operation.id)
+    return ActionResult({"ok": True, "source_operation_id": model.source_operation_id,
+                         "identity": identity, "provenance": provenance, **result})
 
 
 def _lyrics_resolve_masks(
@@ -1730,9 +1807,12 @@ def _lyrics_resolve_masks(
     provider = str(source.result.get("provider") or source.input.get("provider") or "")
     provider_id = str(source.result.get("provider_id") or source.input.get("provider_id") or "")
     identity = model.music_identity.model_dump(mode="json")
+    accepted_refs = {f"{provider}:{provider_id}"}
+    if source.result.get("candidate_ref"):
+        accepted_refs.add(source.result["candidate_ref"])
     if (
         identity.get("source_kind") != "provider"
-        or identity.get("source_ref") != f"{provider}:{provider_id}"
+        or identity.get("source_ref") not in accepted_refs
     ):
         raise ActionFailure("canonical_music_identity_source_mismatch")
     identity_operation = context.store.get_operation(model.identity_evidence_operation_id)
@@ -1742,6 +1822,8 @@ def _lyrics_resolve_masks(
         raise ActionFailure("lyrics_identity_operation_action_mismatch")
     if identity_operation.status != "succeeded" or not identity_operation.result:
         raise ActionFailure("lyrics_identity_operation_not_succeeded")
+    if identity.get("source_ref") == source.result.get("candidate_ref") and identity_operation.id != source.result.get("search_operation_id"):
+        raise ActionFailure("lyrics_identity_evidence_mismatch")
     candidates = list(identity_operation.result.get("candidates") or [])
     matching_candidates = [
         candidate
@@ -1896,7 +1978,15 @@ def _resolved_update_lyrics(context: ActionContext, item: LyricsUpdateItem) -> t
     if item.lyrics_source is None:
         text, digest = lyrics_for_existing_update(context, item)
         return text, digest, None
-    text, source = lyrics_resource(context, item.lyrics_source, target_file_path=item.file_path)
+    if item.lyrics_source.type == "lyrics_translation":
+        from musicops.translation_resource import translated_resource
+
+        target = context.library_inspector.evidence_for_file(item.file_path, include={"metadata"})
+        if not target.get("ok") or not target.get("exists"):
+            raise ActionFailure("lyrics_update_target_unavailable")
+        text, source = translated_resource(context, item.lyrics_source.operation_id, track=target.get("metadata") or {})
+    else:
+        text, source = lyrics_resource(context, item.lyrics_source, target_file_path=item.file_path)
     return text, source["sha256"], source
 
 
@@ -2231,6 +2321,10 @@ def build_registry() -> dict[str, Action]:
         Action("metadata.fetch", MetadataFetchInput, _metadata_fetch, risk="external_service", availability=_metadata_available),
         Action("lyrics.search", LyricsSearchInput, _lyrics_search, risk="external_service"),
         Action("lyrics.fetch", LyricsFetchInput, _lyrics_fetch, risk="external_service"),
+        Action("lyrics.translate", LyricsTranslateInput, _lyrics_translate, risk="external_service",
+               confirmation_policy="explicit_intent_sufficient", availability=_translation_available,
+               data_handling={"boundary": "configured_external_processor", "payload_classes": ["lyric_records", "track_identity", "owner_translation_preferences"], "purposes": ["authorized_lyrics_translation"]},
+               lease_recovery_safe=False, max_attempts=1),
         Action(
             "lyrics.resolve_masks",
             ResolveMaskedLyricsInput,
@@ -2459,7 +2553,7 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "preconditions": [
             "The download must be normalized_staged and its temporary source must still be available. Supply download_ref from a succeeded download.fetch to reuse its verified temporary file and manifest binding, or provide the legacy explicit binding fields.",
             "An unopposed Vmomo Explicit title marker supports explicit. Use unknown for uncertainty. For a contrary rating supply bound content_rating_stt_operation_id and a reason based on positive audio evidence.",
-            "Supply exactly one of lyrics or lyrics_source. Use a library_file lyrics_source with a specific tag or hash when needed to preserve selected embedded text.",
+            "Supply exactly one of lyrics or lyrics_source. Use a library_file lyrics_source to copy embedded text or type=lyrics_translation with a succeeded lyrics.translate Operation ID for a bound bilingual result.",
             "For original lyrics, supply status=original and source_operation_id from lyrics.fetch; omit source_sha256 and translated_lines.",
             "For translated lyrics, supply status=translated, source_operation_id, canonical source_sha256 and translated_lines; source binding is verified.",
             "For translation_failed, unavailable or instrumental, provide a reason; translation_failed also requires the source Operation.",
@@ -2519,12 +2613,27 @@ _ACTION_GUIDANCE_OVERRIDES: dict[str, dict[str, Any]] = {
         "preconditions": ["Use confirmed live library file paths; index paths and filename candidates alone are insufficient."],
         "returns": ["Per-file deletion result and verification."],
     },
+    "lyrics.search": {
+        "summary": "Find lyric candidates and select by candidate_ref.",
+        "preconditions": ["Compare track title, artist, release and duration. Use the selected candidate_ref with the search Operation ID; no provider-specific routing is necessary. Provider availability does not establish reuse rights."],
+        "returns": ["Candidates with source alias, candidate_ref, identity, duration and available provenance."],
+    },
+    "lyrics.fetch": {
+        "summary": "Fetch lyrics using a selected candidate from a succeeded search.",
+        "preconditions": ["Supply search_operation_id and candidate_ref from that search. Legacy provider and provider_id remain supported. Process only permitted material."],
+        "returns": ["Canonical LRC, any available provider translation, hashes and source binding."],
+    },
+    "lyrics.translate": {
+        "summary": "Translate a bound LRC resource using the configured external model and owner preferences.",
+        "preconditions": ["Only translate material permitted for external processing. Read protocol topic=translation for enabled models and default. Pass the succeeded source Operation ID and optionally a model. The server applies the existing preferences. An upstream refusal is terminal; do not retry via another model to evade it."],
+        "returns": ["Canonical and bilingual LRC, hashes, selected model, preference digest and source binding. No library write."],
+    },
     "library.update_lyrics": {
         "summary": "Write exact lyric text to existing library files under the live mutation policy.",
         "preconditions": [
             "Use target with the selected search Operation ID and song member, or a verified file_path. The server resolves and pins the live file. Bind the intended text to the selected track; no separate locator or exact re-search is needed.",
             "Do not probe this mutation with placeholder lyrics; the server derives and verifies the submitted text hash.",
-            "lyrics_source can select a distinct library_file or the canonical/translated text from a succeeded lyrics.fetch Operation. Provider translation and Agent translation are separate modes.",
+            "lyrics_source can select a distinct library_file, canonical/translated text from lyrics.fetch, or type=lyrics_translation with the succeeded lyrics.translate Operation ID. The new translation reference checks target identity; no manual text transfer is needed.",
             "For multiple embedded texts choose tag or expected_sha256 from library.read lyrics.choices. Text and LRC are copied verbatim; native binary SYLT is unsupported.",
             "The selected text hash is bound at submission. Missing, ambiguous, expired and changed sources fail explicitly.",
         ],

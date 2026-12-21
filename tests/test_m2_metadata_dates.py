@@ -79,7 +79,7 @@ def test_real_file_and_index_date_action_chain(tmp_path, monkeypatch):
     verify = {"file_path": "target.flac", "query": "Target",
               "expected_album_group": {"album_id": "original", "release_date": "2006"}}
     with TestClient(app) as client:
-        assert len(client.get("/actions", headers=HEADERS).json()["actions"]) == 26
+        assert len(client.get("/actions", headers=HEADERS).json()["actions"]) == 27
         diagnosis = operation(client, "library.album_diagnose", diagnosed, "diagnose-dates")["result"]
         mapping = diagnosis["release_date_mapping"]
         assert diagnosis["index_group_evidence"]["group_field_differences"][0]["field"] == "release_date"

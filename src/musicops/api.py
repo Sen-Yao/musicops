@@ -34,6 +34,7 @@ from musicops.approval_renderer import render_approval_html
 from musicops.discovery import MAX_CONTRACTS, MAX_WAIT_SECONDS, PROTOCOL_VERSION, discovery_view, service_guide
 from musicops.library import LibraryInspector
 from musicops.lyrics_provider import LyricsProviderClient
+from musicops.lyrics_translation import LyricsTranslator
 from musicops.metadata_provider import MetadataProviderClient
 from musicops.navidrome import NavidromeClient
 from musicops.operation_types import OperationStatus, TERMINAL_OPERATION_STATUSES
@@ -164,7 +165,7 @@ def _normalized_input(action_name: str, validated: BaseModel) -> dict[str, Any]:
         mode="json",
         exclude_none=action_name in {
             "library.search", "library.read", "navidrome.search", "download.search", "library.album_diagnose", "library.update_cover",
-            "library.update_lyrics", "library.update_metadata", "library.import.prepare", "library.import",
+            "library.update_lyrics", "library.update_metadata", "library.import.prepare", "library.import", "lyrics.fetch", "lyrics.translate",
         },
     )
     if action_name == "download.fetch":
@@ -189,6 +190,7 @@ def create_app(
     start_worker: bool = True,
     mutation_mode: str | None = None,
     chatgpt_token_sha256: str | None = None,
+    lyrics_translator: LyricsTranslator | None = None,
 ) -> FastAPI:
     mutation_mode = (mutation_mode or os.environ.get("MUSICOPS_MUTATION_MODE") or "strict").strip().lower()
     if mutation_mode not in {"strict", "personal_auto"}:
@@ -219,6 +221,7 @@ def create_app(
         lyrics_provider=lyrics_provider or LyricsProviderClient(),
         metadata_provider=metadata_provider or MetadataProviderClient(),
         remote_stt_runner=remote_stt_runner or run_remote_clip_stt,
+        lyrics_translator=lyrics_translator if lyrics_translator is not None else LyricsTranslator(),
     )
     registry = build_registry()
     action_schema_digest = registry_digest(registry, context)
@@ -630,7 +633,10 @@ def create_app(
             return guide
         if topic not in TOPICS and topic not in {"start", "execution"}:
             raise HTTPException(status_code=404, detail="unknown_protocol_topic")
-        return topic_view(guide, topic)
+        result = topic_view(guide, topic)
+        if topic == "translation":
+            result["translation_service"] = context.lyrics_translator.describe()
+        return result
 
     @app.get("/actions", dependencies=[Depends(authenticate)])
     def actions(

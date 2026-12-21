@@ -26,6 +26,7 @@ LARGE_VALUE_KEYS = {
     "raw_response",
     "transcript",
     "translated_lrc",
+    "bilingual_lrc",
     "resolved_canonical_lrc",
 }
 
@@ -106,6 +107,8 @@ class OperationRecord:
         preserve_lyrics_paths: frozenset[tuple[str, ...]] = frozenset()
         if not full and self.action == "lyrics.fetch":
             preserve_lyrics_paths = frozenset({("canonical_lrc",), ("translated_lrc",)})
+        elif not full and self.action == "lyrics.translate":
+            preserve_lyrics_paths = frozenset({("canonical_lrc",), ("bilingual_lrc",)})
         elif (
             not full
             and self.action == "library.read"

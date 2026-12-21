@@ -21,7 +21,7 @@ BUILD_TREE="${MUSICOPS_BUILD_TREE:?MUSICOPS_BUILD_TREE is required}"
 BUILD_TIME="${MUSICOPS_BUILD_TIME:?MUSICOPS_BUILD_TIME is required}"
 SOURCE_MANIFEST_SHA256="${MUSICOPS_SOURCE_MANIFEST_SHA256:?MUSICOPS_SOURCE_MANIFEST_SHA256 is required}"
 ACTION_SCHEMA_DIGEST="${MUSICOPS_ACTION_SCHEMA_DIGEST:?MUSICOPS_ACTION_SCHEMA_DIGEST is required}"
-EXPECTED_ACTION_COUNT="${MUSICOPS_EXPECTED_ACTION_COUNT:-25}"
+EXPECTED_ACTION_COUNT="${MUSICOPS_EXPECTED_ACTION_COUNT:-27}"
 EXPECTED_UNCONSUMED_APPROVALS="${MUSICOPS_EXPECTED_UNCONSUMED_APPROVALS:-0}"
 
 if [[ "$BUILD_COMMIT" != "$(git -C "$REPOSITORY_ROOT" rev-parse HEAD)" ]]; then
@@ -142,7 +142,8 @@ actions = json.load(urllib.request.urlopen(request, timeout=10))
 assert actions['schema_digest'] == '$ACTION_SCHEMA_DIGEST', actions['schema_digest']
 assert len(actions['actions']) == int('$EXPECTED_ACTION_COUNT'), len(actions['actions'])
 by_name = {row['name']: row for row in actions['actions']}
-assert 'lyrics.translate' not in by_name, 'lyrics.translate must remain removed'
+assert 'lyrics.translate' in by_name, 'lyrics.translate missing'
+assert by_name['lyrics.translate']['confirmation_policy'] == 'explicit_intent_sufficient'
 prepare = by_name['library.import.prepare']
 assert prepare['operation_profile'] == 'normalized_staged', prepare
 prepare_properties = prepare['input_schema']['\$defs']['StagedLyricsInput']['properties']
