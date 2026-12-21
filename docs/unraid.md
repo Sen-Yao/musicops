@@ -16,7 +16,7 @@ Its pinned reference is `ziyaolin/musicops@sha256:9491265268978dbfbda71d72a3dceb
 
 1. Smoke-test the pinned image with temporary data and library directories and a synthetic token. Verify `/health/ready`, image provenance, and the authenticated `/actions` contract.
 2. Verify storage health and the previous image, configuration, and SQLite backup. For a Compose migration, preserve the Compose configuration and avoid `compose down`, which can remove the custom network. Retain the previous image locally. Free the production name and port before applying the Unraid template.
-3. After applying, verify the actual running image ID against the digest, local and public readiness, authenticated Catalog, persistent mounts, and the worker. Confirm `lyrics.translate` is absent and both library write schemas accept the Agent translation payload. Use isolated resources or read-only checks for verification.
+3. After applying, verify the actual running image ID against the digest, local and public readiness, authenticated Catalog, persistent mounts, and the worker. Confirm `lyrics.translate` is present (available when configured), and both library write schemas accept the new translation Operation reference and legacy Agent translation payload. Use isolated resources or read-only checks for verification.
 4. If the new container fails, stop it and restore the previous image and configuration. For the initial Compose migration, use the saved Compose configuration and previous local image. Confirm readiness and the Catalog after restoration. Restore the database snapshot only when recovery requires it, after stopping writes and preserving the current database.
 
 ## Apply the template over SSH

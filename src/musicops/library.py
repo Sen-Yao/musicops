@@ -1634,10 +1634,18 @@ def _extract_metadata(tags: Any, *, audio_format: str = "", warnings: list[dict[
 
 
 def _extract_lyrics(tags: Any, *, warnings: list[dict[str, str]]) -> tuple[str, str]:
+    def lyric_text(value: Any) -> str:
+        # Lyrics are text resources, not normalized metadata labels. Preserve
+        # the exact selected tag bytes' text, including trailing LRC newlines.
+        value = getattr(value, "text", value)
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else ""
+        return value if isinstance(value, str) and value.strip() else ""
+
     for key in _LYRICS_KEYS:
         try:
             if key in tags:
-                text = _stringify(tags[key])
+                text = lyric_text(tags[key])
                 if text:
                     return text, str(key)
         except Exception as exc:
@@ -1653,7 +1661,7 @@ def _extract_lyrics(tags: Any, *, warnings: list[dict[str, str]]) -> tuple[str, 
         key_text = str(key)
         if key_text.startswith(("USLT", "SYLT")) or "lyric" in key_text.lower():
             try:
-                text = _stringify(tags[key])
+                text = lyric_text(tags[key])
             except Exception as exc:
                 _warn(warnings, code="lyrics_tag_read_failed", detail=f"{key_text}:{exc.__class__.__name__}:{exc}")
                 continue

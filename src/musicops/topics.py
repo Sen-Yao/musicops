@@ -32,14 +32,13 @@ TOPICS = {
         'For presence alone read the selected file with include=["lyrics_summary"] and stop. '
         "For an existing target use library.update_lyrics with the selected search member directly. lyrics_source can "
         "copy from a distinct library_file selected by tag or hash, or a successful "
-        "lyrics.fetch. Verify text separately from format, language and description.",
+        "lyrics.fetch, or use type=lyrics_translation to apply a succeeded lyrics.translate bilingual result. Verify text separately from format, language and description.",
     ),
     "sources": (
         "Find canonical lyrics or resolve masked words",
         ("lyrics.search", "lyrics.fetch", "lyrics.resolve_masks", "audio.transcribe"),
-        "LRCLIB, NetEase Cloud Music and QQ Music are built-in technical lyrics sources. "
         "Use lyrics.search by title, artist and album as available, then choose a returned "
-        "candidate and use lyrics.fetch with that candidate's provider and provider_id. "
+        "candidate and use lyrics.fetch with its search_operation_id and candidate_ref. Provider-specific selectors are unnecessary. Provenance is retained. "
         "The succeeded lyrics.fetch "
         "Operation ID can be cited as a lyrics resource. Provider availability does not establish "
         "permission to reuse returned text. Resolve directly only when visible text makes the word unambiguous. Bare asterisks "
@@ -50,9 +49,12 @@ TOPICS = {
     ),
     "translation": (
         "Translate canonical lyrics using the owner's style",
-        ("lyrics.fetch", "library.update_lyrics"),
-        "Use the canonical records and live target contract. Keep provider translation "
-        "distinct from agent translation.",
+        ("lyrics.fetch", "lyrics.translate", "library.update_lyrics"),
+        "For permitted material, submit lyrics.translate with the selected canonical source Operation. "
+        "Choose an enabled model or omit it for the configured default. The server applies the full owner preferences and assembles bilingual LRC. "
+        "Use its Operation ID as type=lyrics_translation in library.update_lyrics or library.import.prepare. "
+        "Translation does not publish or overwrite files. Respect source-use constraints and external processor refusals. "
+        "Keep third-party translation and generated translation distinct.",
     ),
     "cover": (
         "Inspect or change artwork",

@@ -32,7 +32,7 @@ def test_progressive_discovery_and_legacy_contract_agree(tmp_path):
         assert "ambiguous_media leaves this candidate or media unconfirmed, not the whole task" in resource_semantics["vmomo_media"]
         assert "do not establish current file contents" in resource_semantics["navidrome"]
         catalog = client.get(guide["discovery"]["catalog"], headers=HEADERS).json()
-        assert len(catalog["actions"]) == 26
+        assert len(catalog["actions"]) == 27
         assert all("input_schema" not in item and item["contract"] for item in catalog["actions"])
         names = "library.update_cover,library.read,library.import.prepare"
         full = client.get(f"/actions?view=full&names={names}", headers=HEADERS).json()["actions"]

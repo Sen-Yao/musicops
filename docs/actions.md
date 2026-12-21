@@ -38,7 +38,7 @@ resolved inside MusicOps on Yggdrasil.
 | Library mutation | `library.import`, `library.add`, `library.update_metadata`, `library.update_lyrics`, `library.update_cover`, `library.move`, `library.delete` |
 | Download | `download.search`, `download.inspect`, `download.fetch` |
 | Canonical metadata | `metadata.search`, `metadata.fetch` |
-| Lyrics/language | `lyrics.search`, `lyrics.fetch`, `lyrics.resolve_masks` |
+| Lyrics/language | `lyrics.search`, `lyrics.fetch`, `lyrics.translate`, `lyrics.resolve_masks` |
 | Audio | `audio.transcribe` |
 | Navidrome | `navidrome.search`, `navidrome.verify`, `navidrome.refresh` |
 | Temporary files | `temporary.inspect`, `temporary.delete`, `library.import.prepare` |
@@ -108,8 +108,8 @@ authoritative for writes, approvals and recovery.
 
 LRCLIB, NetEase Cloud Music and QQ Music are the built-in technical sources for
 `lyrics.search` and `lyrics.fetch`. Search using the known title, artist and
-album, select a returned candidate, then fetch with its `provider` and
-`provider_id`. The succeeded `lyrics.fetch` Operation ID is the resource
+album, select a returned candidate, then fetch with its `search_operation_id` and
+`candidate_ref`. Source aliases distinguish providers without requiring provider-specific routing. The existing provider and provider_id input pair remains supported for legacy clients; truthful source provenance is retained. The succeeded `lyrics.fetch` Operation ID is the resource
 reference for a later lyrics update. Provider availability and returned
 content do not establish permission to reuse lyrics or translations. Follow
 the applicable content rights and the live write contract before any update.
@@ -247,8 +247,7 @@ collision checks, and the configured execution policy remain mandatory.
 Provider results are candidates, not identity proof. Agent-generated lyrics
 translations must bind the canonical source operation and its SHA-256, plus
 identity evidence, to the exact target. MusicOps assembles bilingual LRC
-deterministically from ordered translation entries; it does not call a
-translation model. Submit through the live-supported `library.import.prepare`
+deterministically from ordered translation entries. For authorized material, `lyrics.translate` now calls an owner-configured model and applies the same full owner preferences. Submit through the live-supported `library.import.prepare`
 or `library.update_lyrics` contract. The write follows the live execution policy.
 
 Canonical metadata comes from a succeeded metadata operation, not filenames,
@@ -312,10 +311,43 @@ the SHA-256 of a separately generated 32-byte lowercase-hex token. The raw
 token belongs only in the private connector's server-side secret store.
 Unset or rotate the digest to revoke it; the existing API token is unchanged.
 The credential represents the same trusted owner and can access all existing
-protected business endpoints, including discovery, the 26 Actions, Operation
+protected business endpoints, including discovery, the 27 Actions, Operation
 observation/cancellation and Approval read/execute. It does not add new admin
 endpoints, roles, tables, approval modes, or namespaces. The normal live
 mutation policy, explicit user intent, strict previews, resource binding and
 readback rules still apply. Never expose this credential to the browser/model
 or make the connector public. This does not grant permission to reuse third-party
 content. The connector should use live contracts and preserve idempotency.
+
+### Configured lyrics translation
+
+`GET /protocol?topic=translation` lists enabled model IDs, default and full owner preferences.
+Configure `MUSICOPS_TRANSLATION_BASE_URL`, `MUSICOPS_TRANSLATION_API_KEY`,
+`MUSICOPS_TRANSLATION_MODELS` (comma-separated), `MUSICOPS_TRANSLATION_DEFAULT_MODEL`
+and, only for appropriately authorized catalogue content,
+`MUSICOPS_TRANSLATION_ALLOWED_LYRIC_PROVIDERS` on the server. No configuration
+values containing secrets are exposed in discovery. The optional action is
+unavailable when configuration is absent or invalid; no other action depends
+on the translation service. HTTPS is required except for loopback testing.
+Use the existing secret provisioning and DockerMan mechanisms.
+
+Submit `lyrics.translate` with `source_operation_id` from a succeeded `lyrics.fetch`,
+`lyrics.resolve_masks` or `library.read` (request both metadata and lyrics_text).
+Only process material you are permitted to send to the external processor.
+Select `model` from the configured list or omit it. The canonical digest may be
+provided as an optional additional check. The external model receives the owner
+preferences, identity, provenance and ordered lyric records. No automatic fallback
+model or retry occurs on a refusal; the operator must respect it. A bounded
+response must have one translation string per timestamped record. The existing
+assembler retains timestamps and source text apart from its existing explicit
+credit-marker rule. Semantic accuracy still requires an appropriate review.
+Plain unsynchronized lyrics are not supported by this translation action.
+
+A succeeded translation Operation returns the canonical and bilingual LRC,
+digests, model and preference digest. Use `lyrics_source` with
+`{"type": "lyrics_translation", "operation_id": "op_example_translation"}`
+in `library.update_lyrics` or `library.import.prepare`. The server validates the
+source, rebuilds the bilingual text and verifies target identity; the existing
+publication policy still applies. Translation alone does not change the library.
+The old provider translation and agent-assembled translation paths remain
+compatible. Source records follow ordinary Ledger retention.

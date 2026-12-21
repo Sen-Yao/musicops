@@ -56,7 +56,7 @@ def test_every_contract_and_auth_endpoint(tmp_path, mode):
             assert client.get(path).status_code == 401
         actions = client.get("/actions?view=full", headers=HEADERS).json()["actions"]
         assert {row["name"] for row in actions} == set(build_registry())
-        assert len(actions) == 26
+        assert len(actions) == 27
         for row in actions:
             assert row["mutation_mode"] == mode
         assert submit(client, "unknown.action", {}).status_code == 404
